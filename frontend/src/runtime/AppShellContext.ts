@@ -14,6 +14,7 @@ export interface AppShellActions {
   openKnowledge: () => void
   /** Ticket 16 (MODEL-01A): the model-profile settings workspace (admin). */
   openSettings: () => void
+  openSagJevWarning: () => void
   /** Ticket 18 (AST-01A): the assistant workspace (admin). */
   openAssistants: () => void
   /** AC-02 (admin console): the fullscreen operator console. */
@@ -38,6 +39,7 @@ const AppShellContext = createContext<AppShellActions & AppShellState>({
   openImport: noop,
   openKnowledge: noop,
   openSettings: noop,
+  openSagJevWarning: noop,
   openAssistants: noop,
   openAdmin: noop,
   openDocument: noop,

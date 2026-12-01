@@ -26,6 +26,7 @@ export interface AnswerRunObserver {
 }
 
 export interface AnswerRunOptions {
+  retrievalMode?: import("../types/retrieval").RetrievalMode
   runId?: string
   sessionId?: string
   /** Internal tracing bridge for runner work that starts before its event is yielded. */

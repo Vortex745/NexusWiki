@@ -117,7 +117,9 @@ export function traceEventLabel(event: TraceEvent): string {
       (reason): reason is string => typeof reason === "string",
     )
     if (reasons.length > 0) {
-      const prefix = event.data.correction ? "补充检索" : "检索知识库"
+      const prefix = event.data.retrievalMode === "sag"
+        ? "SAG 检索"
+        : event.data.correction ? "补充检索" : "检索知识库"
       const count =
         typeof event.data.resultCount === "number" && Number.isInteger(event.data.resultCount)
           ? ` · ${event.data.resultCount} 条结果`

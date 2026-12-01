@@ -1,4 +1,4 @@
-import type { RunHistory, SseEventData } from "@core/conversation"
+import type { RunHistory, RunTransition, SseEventData } from "@core/conversation"
 import type { ReasoningCapability, ReasoningEffort } from "../../../src/types/answer"
 
 import { MIME_BY_EXTENSION } from "./constants"
@@ -49,7 +49,16 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorized = handler
 }
 
-export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+export interface ApiFetchOptions {
+  /** False for background reports that must never change the session UI. */
+  notifyUnauthorized?: boolean
+}
+
+export async function apiFetch(
+  path: string,
+  init: RequestInit = {},
+  options: ApiFetchOptions = {},
+): Promise<Response> {
   const headers = new Headers(init.headers)
   const sentToken = accessToken
   if (sentToken) headers.set("Authorization", `Bearer ${sentToken}`)
@@ -57,7 +66,9 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   // Only a rejected TOKEN means the session is gone. A 401 on a request that
   // carried no token is simply "not signed in yet" — reporting that would make
   // the session probe below re-enter itself without end.
-  if (response.status === 401 && sentToken && sentToken === accessToken) onUnauthorized?.()
+  if (response.status === 401 && sentToken && sentToken === accessToken && options.notifyUnauthorized !== false) {
+    onUnauthorized?.()
+  }
   return response
 }
 
@@ -82,6 +93,7 @@ export interface SessionPayload {
   operator: boolean
   /** A private workspace that must configure embedding before it can work. */
   requiresEmbeddingSetup?: boolean
+  jevConfigured?: boolean
 }
 
 export interface AuthConfigPayload {
@@ -287,6 +299,27 @@ export async function fetchRunHistory(runId: string): Promise<RunHistory> {
   return (await response.json()) as RunHistory
 }
 
+/** Best-effort lifecycle report; a failure never affects the chat run. */
+export function reportRunTransition(transition: RunTransition): void {
+  if (!transition.runId || !transition.sessionId) return
+  void apiFetch("/client-logs/run-transition", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      machine_id: transition.machineId,
+      run_id: transition.runId,
+      session_id: transition.sessionId,
+      machine_event: transition.event,
+      from_state: transition.fromState,
+      to_state: transition.toState,
+      occurred_at: transition.occurredAt,
+      state_duration_ms: transition.stateDurationMs,
+      source: "browser",
+    }),
+    keepalive: true,
+  }, { notifyUnauthorized: false }).catch(() => {})
+}
+
 const REASONING_LEVELS: readonly ReasoningEffort[] = ["low", "high", "max"]
 
 function isReasoningEffort(value: unknown): value is ReasoningEffort {
@@ -353,6 +386,8 @@ export async function fetchReasoningCapability(): Promise<ReasoningCapability> {
   return parseReasoningCapability(await response.json())
 }
 
+export type RetrievalMode = "default" | "sag"
+
 export interface ChatRequestBody {
   message: string
   runId: string
@@ -382,6 +417,14 @@ export interface ChatRequestBody {
    * the server refuses an explicit value it cannot honour.
    */
   reasoningEffort?: ReasoningEffort
+  retrievalMode?: RetrievalMode
+}
+
+export class ChatRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message)
+    this.name = "ChatRequestError"
+  }
 }
 
 /**
@@ -392,6 +435,7 @@ export async function streamChat(
   body: ChatRequestBody,
   onEvent: (data: SseEventData) => void,
   signal: AbortSignal,
+  onOpen?: () => void,
 ): Promise<void> {
   const response = await apiFetch("/chat", {
     method: "POST",
@@ -404,10 +448,15 @@ export async function streamChat(
     // Ticket 08 (KB-04): a rejected knowledge selection (400/404/409) carries
     // the server's reason — surface it instead of a bare status code, so the
     // user learns the selected knowledge base is archived or unknown.
-    const payload = (await response.json().catch(() => ({}))) as { error?: string }
-    throw new Error(payload.error || `服务器错误 (${response.status})`)
+    const payload: unknown = await response.json().catch(() => null)
+    const details = typeof payload === "object" && payload !== null ? payload : {}
+    const message = "error" in details && typeof details.error === "string" ? details.error : ""
+    const code = "code" in details && typeof details.code === "string" ? details.code : undefined
+    throw new ChatRequestError(message || `服务器错误 (${response.status})`, response.status, code)
   }
   if (!response.body) throw new Error("浏览器不支持流式响应")
+
+  onOpen?.()
 
   const reader = response.body.getReader()
   const decoder = new TextDecoder()

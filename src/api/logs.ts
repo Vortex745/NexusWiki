@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process"
-import { existsSync, readdirSync, statSync } from "node:fs"
+import { readdirSync, statSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import { Router, type Request, type Response } from "express"
 import { requireOperator } from "./operator_guard"
 import { resolveLogDir } from "../logging/file_destination"
+import { SilentLogger, type Logger } from "../logging/logger"
 import { formatLocalDateKey } from "../logging/weknora_text"
 
 /**
@@ -160,6 +161,102 @@ export function createLogsRouter(options: LogsRouterOptions = {}): Router {
         path: file.path,
       })
     }
+  })
+
+  return router
+}
+
+/**
+ * The browser reports XState lifecycle transitions here so the system log can
+ * show the client-side run gate. This route accepts only the lifecycle fields:
+ * no message text, prompt, references or tokens. Validation happens once, at
+ * this boundary; the logger is the same system logger as the rest of the app.
+ */
+
+const RUN_MACHINE_ID = "conversationRun"
+const RUN_EVENTS = new Set(["START", "CANCEL_REQUESTED", "SETTLED"])
+const RUN_STATES = new Set(["idle", "running", "awaitingRelease"])
+const CLIENT_ID = /^[A-Za-z0-9._:-]{1,200}$/
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+export interface ClientLogsRouterOptions {
+  logger?: Logger
+}
+
+function isRunEvent(value: unknown): value is string {
+  return typeof value === "string" && RUN_EVENTS.has(value)
+}
+
+function isRunState(value: unknown): value is string {
+  return typeof value === "string" && RUN_STATES.has(value)
+}
+
+function isClientId(value: unknown): value is string {
+  return typeof value === "string" && CLIENT_ID.test(value)
+}
+
+function isOccurredAt(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    ISO_TIMESTAMP.test(value) &&
+    Number.isFinite(Date.parse(value))
+  )
+}
+
+function isStateDuration(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+export function createClientLogsRouter(options: ClientLogsRouterOptions = {}): Router {
+  const router = Router()
+  const logger = options.logger ?? new SilentLogger()
+
+  router.post("/client-logs/run-transition", async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | null | undefined
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      res.status(400).json({ error: "invalid run transition" })
+      return
+    }
+
+    const {
+      machine_id,
+      run_id,
+      session_id,
+      machine_event,
+      from_state,
+      to_state,
+      occurred_at,
+      state_duration_ms,
+      source,
+    } = body
+    if (
+      machine_id !== RUN_MACHINE_ID ||
+      !isClientId(run_id) ||
+      !isClientId(session_id) ||
+      !isRunEvent(machine_event) ||
+      !isRunState(from_state) ||
+      !isRunState(to_state) ||
+      from_state === to_state ||
+      !isOccurredAt(occurred_at) ||
+      !isStateDuration(state_duration_ms) ||
+      source !== "browser"
+    ) {
+      res.status(400).json({ error: "invalid run transition" })
+      return
+    }
+
+    await logger.info("client.run_transition", {
+      machine_id: RUN_MACHINE_ID,
+      run_id,
+      session_id,
+      machine_event,
+      from_state,
+      to_state,
+      occurred_at,
+      state_duration_ms,
+      source: "browser",
+    })
+    res.status(204).end()
   })
 
   return router

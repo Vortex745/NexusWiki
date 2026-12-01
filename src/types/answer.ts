@@ -1,4 +1,4 @@
-import type { RetrievalResult } from "./retrieval"
+import type { RetrievalMode, RetrievalResult } from "./retrieval"
 import type { AnswerBasis, TokenUsage } from "./agent"
 
 /**
@@ -345,6 +345,8 @@ export interface RouteTraceData {
 }
 
 export interface RetrievalTraceData {
+  retrievalMode?: RetrievalMode
+  sagHops?: number
   correction?: boolean
   channelStatuses?: Partial<Record<
     RetrievalResult["source"],
@@ -469,7 +471,7 @@ export interface RetrievalTraceData {
  * unavailable reranker, or the multi-query merge).
  */
 export interface FinalContextOrdering {
-  source: "dedicated_rerank" | "fused"
+  source: "dedicated_rerank" | "fused" | "sag_jev"
   reason?: "not_configured" | "below_threshold" | "unavailable" | "multi_query_aggregation"
 }
 

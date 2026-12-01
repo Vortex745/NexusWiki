@@ -91,15 +91,10 @@ export class TaskRepo {
     const executionId = uuid()
     const tx = this.db.transaction(() => {
       const row = this.db.prepare(
-        `SELECT candidate.* FROM task_pending_ops candidate
-         WHERE candidate.status = 'pending'
-           AND (candidate.next_attempt_at IS NULL OR candidate.next_attempt_at <= ?)
-           AND (candidate.op = 'ingest' OR NOT EXISTS (
-             SELECT 1 FROM task_pending_ops ingestion
-             WHERE ingestion.doc_id = candidate.doc_id
-               AND ingestion.op = 'ingest' AND ingestion.status = 'running'
-           ))
-         ORDER BY candidate.id ASC
+        `SELECT * FROM task_pending_ops
+         WHERE status = 'pending'
+           AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         ORDER BY id ASC
          LIMIT 1`
       ).get(now) as TaskRow | undefined
       if (!row) return null
@@ -172,6 +167,20 @@ export class TaskRepo {
            execution_id = NULL
        WHERE id = ? AND status = 'running' AND execution_id = ?`
     ).run(nextAttemptAt, nextAttemptAt, taskId, executionId)
+    return info.changes === 1
+  }
+
+  /**
+   * Cleanup deferral: put a running task back to pending with a due time,
+   * without consuming its retry budget. Fenced by execution identity like
+   * recordFailure; a superseded execution cannot defer the newer run's task.
+   */
+  defer(taskId: number, nextAttemptAt: string, executionId: string | null): boolean {
+    const info = this.db.prepare(
+      `UPDATE task_pending_ops
+       SET status = 'pending', claimed_at = NULL, next_attempt_at = ?, execution_id = NULL
+       WHERE id = ? AND status = 'running' AND execution_id = ?`
+    ).run(nextAttemptAt, taskId, executionId)
     return info.changes === 1
   }
 
@@ -296,6 +305,14 @@ export class TaskRepo {
       `SELECT * FROM task_pending_ops WHERE doc_id = ? ORDER BY id DESC LIMIT 1`
     ).get(docId) as TaskRow | undefined
     return row ? rowToTask(row) : null
+  }
+
+  hasActiveIngest(docId: string): boolean {
+    const row = this.db.prepare(
+      `SELECT 1 FROM task_pending_ops
+       WHERE doc_id = ? AND op = 'ingest' AND status IN ('pending', 'running') LIMIT 1`
+    ).get(docId)
+    return row !== undefined
   }
 
   getById(taskId: number): IngestionTask | null {

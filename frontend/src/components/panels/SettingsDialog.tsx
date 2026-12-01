@@ -216,7 +216,8 @@ function ProfileConfigForm({
   )
   const { showToast } = useAppShell()
   const scrollRef = useRef<HTMLDivElement>(null)
-  const discoverable = profile.kind !== "rerank"
+  const typesafe = profile.kind === "typesafe"
+  const rerank = profile.kind === "rerank"
 
   // A tall error (wrapped hint) scrolls inside the fixed frame; keep its last
   // line visible instead of leaving it below the fold.
@@ -279,8 +280,10 @@ function ProfileConfigForm({
       }
       setDetected(result.models)
       if (result.models.length === 0) {
-        if (profile.kind === "rerank") {
+        if (rerank) {
           setNotice("该提供商未公开重排序模型；可直接填写模型名。")
+        } else if (typesafe) {
+          setNotice("该提供商未公开模型列表，可直接填写模型名。")
         } else {
           setError("提供商返回了空模型列表。")
         }
@@ -368,8 +371,8 @@ function ProfileConfigForm({
       >
         <Input
           label="Base URL"
-          description={profile.kind === "typesafe"
-            ? "TypeSafe API 根地址，例如 https://api.typesafe.ai"
+          description={typesafe
+            ? "Jev 协议接口的根地址，支持 TypeSafe、Zleap 等提供商。"
             : "OpenAI 兼容接口的根地址，例如 https://api.openai.com/v1"}
           value={baseUrl}
           placeholder={profile.kind === "typesafe" ? "https://api.typesafe.ai" : "https://api.openai.com/v1"}
@@ -396,10 +399,12 @@ function ProfileConfigForm({
         <div className="flex flex-wrap items-end justify-between gap-2">
           <p className="text-[11px] leading-relaxed text-faint">
             {detected.length > 0
-              ? `已发现 ${detected.length} 个可用${discoverable ? "" : "重排序"}模型`
-              : discoverable
-                ? "填入密钥后可向提供商查询可用模型"
-                : "填入密钥后可向提供商查询可用重排序模型"}
+              ? `已发现 ${detected.length} 个可用${rerank ? "重排序" : ""}模型`
+              : typesafe
+                ? "可选：查询提供商公开的模型"
+                : rerank
+                  ? "填入密钥后可向提供商查询可用重排序模型"
+                  : "填入密钥后可向提供商查询可用模型"}
           </p>
           <Button
             size="sm"
@@ -421,7 +426,7 @@ function ProfileConfigForm({
             onChange={(event) => setDimensions(event.target.value)}
           />
         ) : null}
-        {discoverable ? (
+        {!rerank && !typesafe ? (
           <Select
             label="模型"
             options={modelOptions}
@@ -439,9 +444,11 @@ function ProfileConfigForm({
           <>
             <Input
               label="模型"
-              description="重排序使用专用协议，可直接填写；检测只列出提供商公开的重排序模型。"
+              description={typesafe
+                ? "填写 Jev 协议模型 ID，例如 TypeSafe 的 jev-latest 或 Zleap 的 Zev-1。"
+                : "重排序使用专用协议，可直接填写；检测只列出提供商公开的重排序模型。"}
               value={model}
-              placeholder="BAAI/bge-reranker-v2-m3"
+              placeholder={typesafe ? "jev-latest" : "BAAI/bge-reranker-v2-m3"}
               autoComplete="off"
               spellCheck={false}
               disabled={busy !== null}
@@ -643,9 +650,7 @@ export function SettingsDialog({
                       [profile.id]: saved,
                     }))
                     void refreshProfiles()
-                    // The import intercept reads this flag from /api/session;
-                    // refresh it so a just-configured workspace can import.
-                    if (profile.id === "embedding") void refreshSession()
+                    if (profile.id === "embedding" || profile.id === "typesafe") void refreshSession()
                   }}
                 />
               ))}

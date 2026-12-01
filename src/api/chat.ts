@@ -6,8 +6,6 @@ import type { AnswerRunEvent, ReasoningCapability, ReasoningEffort } from "../ty
 import { singleTenantAccessContext, type AccessContext } from "../access/context"
 import type { SqliteSessionBinder } from "../access/session_binder"
 import {
-  AssistantArchivedError,
-  AssistantNotFoundError,
   defaultAssistantId,
   type AssistantRunSnapshot,
   type AssistantService,
@@ -23,7 +21,10 @@ import { withAgentRunLogging, type AgentRunLogContext } from "../logging/agent_r
 import type { Logger } from "../logging/logger"
 import type { ContextCompactionService } from "../answer/context_compaction"
 
+import { isRetrievalMode } from "../types/retrieval"
+
 interface ChatRequest {
+  retrievalMode?: unknown
   message: string
   /** Defaults to true. Set to false only for legacy non-streaming clients. */
   stream?: boolean
@@ -182,6 +183,7 @@ export function createChatRouter(
    * the operator's server key. Absent → every tenant is allowed.
    */
   chatProfileReady?: (ctx: AccessContext) => boolean,
+  jevProfileReady?: (ctx: AccessContext) => boolean,
   /**
    * 2026-10-31: the conversation-context meter. When wired, a settled run
    * checks whether the session reached its compaction budget and folds it
@@ -255,6 +257,7 @@ export function createChatRouter(
   router.post("/chat", async (req: Request, res: Response) => {
     const {
       message,
+      retrievalMode,
       stream: requestedStream,
       runId: requestedRunId,
       sessionId: requestedSessionId,
@@ -301,6 +304,18 @@ export function createChatRouter(
         return
       }
       reasoningEffort = requestedReasoningEffort
+    }
+
+    if (retrievalMode !== undefined && !isRetrievalMode(retrievalMode)) {
+      res.status(400).json({ error: "retrievalMode must be one of: default, sag" })
+      return
+    }
+    if (retrievalMode === "sag") {
+      const context = (res.locals.accessContext as AccessContext | undefined) ?? singleTenantAccessContext()
+      if (!jevProfileReady?.(context)) {
+        res.status(409).json({ error: "尚未配置 Jev 协议模型，无法使用 SAG 检索模式", code: "jev_not_configured" })
+        return
+      }
     }
 
     const sessionId = typeof requestedSessionId === "string"
@@ -455,6 +470,7 @@ export function createChatRouter(
       ...(req.body?.useWeb === true ? { useWeb: true } : {}),
       // The frozen reasoning-effort request (absent = never asked).
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(retrievalMode === "sag" ? { retrievalMode } : {}),
       ...(retrievalScope ? { retrievalScope } : {}),
       ...(assistantSnapshot ? { assistant: assistantSnapshot } : {}),
     }

@@ -58,6 +58,15 @@ import type {
   MastraRunnerInput,
   MastraRunnerOutput,
 } from "./chat_event_adapter"
+import {
+  answerTerminalStatusOf,
+  answerValidationRoundOf,
+  canValidateAnswerRun,
+  initialAnswerRunSnapshot,
+  isAnswerRunApproved,
+  nextAnswerRunSnapshot,
+  type AnswerRunEvent,
+} from "./answer_run_machine"
 import type { Router } from "../retrieval/router/interface"
 import type {
   RetrievalOrdering,
@@ -82,7 +91,7 @@ import {
   toolToSearchOptions,
 } from "../retrieval/tool_selector"
 import type { Validator } from "../critic/validator/interface"
-import { createKnowledgeAnswerMachine, type KnowledgeObservation } from "./answer_run_state"
+import { bindAnswerBasis } from "./answer_basis"
 import type { RePlanner } from "../critic/replanner/interface"
 import type { ConversationStore, ConversationTurn } from "../answer/conversation_store"
 import type { Contextualizer } from "../answer/contextualizer"
@@ -113,6 +122,7 @@ import type {
   AgentMessage,
   AnswerDegradation,
   AnswerDegradationReason,
+  AnswerBasis,
   Evidence,
   Query,
   RetrievalResult,
@@ -195,7 +205,7 @@ export interface SimpleKnowledgeMastraRunnerDeps {
   /** Factory for the authorized Searcher (called once per run, may be called again for correction retrieval). */
   /** Ticket 19: the assistant snapshot decides which searcher variant runs
    *  (e.g. a `rerankModelProfileId: null` binding runs without the reranker). */
-  createSearcher: (assistant?: import("../assistants/assistant_service").AssistantRunSnapshot) => Searcher
+  createSearcher: (assistant?: import("../assistants/assistant_service").AssistantRunSnapshot, mode?: MastraRunnerInput["retrievalMode"]) => Searcher
   /** Legacy ContextAssembler — builds bounded Context from selected RetrievalResults. */
   assembler: ContextAssembler
   /** Legacy Validator (Critic) — checks answer coverage against context. */
@@ -461,12 +471,6 @@ export function createSimpleKnowledgeMastraRunner(
     const { signal, accessContext, sessionId, runId, retrievalScope, assistant } = input
     const tenantId = resolveTenantId ? resolveTenantId(accessContext) : "default"
     const preparedRoute = input.preparedRoute
-    const control = createKnowledgeAnswerMachine("simple")
-    const advance = (observation: KnowledgeObservation) => {
-      const result = control.advance(observation)
-      if (result.kind === "rejected") throw result.error
-      return result.state
-    }
 
     // -------------------------------------------------------------------------
     // Memory loading + pending clarification consumption (mirrors legacy
@@ -539,13 +543,19 @@ export function createSimpleKnowledgeMastraRunner(
       signal
     )
 
-    const routed = control.advance({ type: "route_selected", route: decision })
-    if (routed.kind === "rejected") {
-      if (decision !== "simple") throw new RouteNotSimpleError(decision)
-      throw routed.error
+    if (decision !== "simple") {
+      // T11 owns only the simple route. Throw RouteNotSimpleError so the
+      // route-dispatch layer can route direct/ambiguous to the T09 runner
+      // and complex to the legacy orchestrator (until T12).
+      throw new RouteNotSimpleError(decision)
     }
     if (!preparedRoute) input.onStageProgress?.("route", { status: "completed", data: { decision } })
-    input.onStageProgress?.("retrieval", { round: 1 })
+    const sagTrace = input.retrievalMode === "sag" ? { retrievalMode: input.retrievalMode } : {}
+    input.onStageProgress?.("retrieval", { round: 1, ...(input.retrievalMode === "sag" ? { data: sagTrace } : {}) })
+    let answerRun = initialAnswerRunSnapshot()
+    const dispatchAnswerRun = (event: AnswerRunEvent): void => {
+      answerRun = nextAnswerRunSnapshot(answerRun, event)
+    }
 
     // Destructive state change belongs to the selected route owner only.
     if (conversationStore && !preparedRoute) {
@@ -567,7 +577,7 @@ export function createSimpleKnowledgeMastraRunner(
     let toolFallbackReason: string | undefined
     let perQueryOptions: SearchOptions = {}
     const buildRouteTrace = (): RouteTraceData => ({
-      ...(preparedRoute?.routeTrace ?? {}),
+      ...preparedRoute?.routeTrace,
       decision: "simple",
       ...(selectedTool ? { selectedTool } : {}),
       ...(toolFallbackReason ? { toolFallbackReason } : {}),
@@ -576,7 +586,7 @@ export function createSimpleKnowledgeMastraRunner(
       ...(contextualizationUsage ? { contextualizationUsage } : {}),
       ...(contextualizationDurationMs != null ? { contextualizationDurationMs } : {}),
     })
-    if (toolSelector) {
+    if (toolSelector && input.retrievalMode !== "sag") {
       const toolResult = await abortable(
         toolSelector.selectTool({ text: contextualizedQuery }, signal),
         signal
@@ -595,7 +605,7 @@ export function createSimpleKnowledgeMastraRunner(
     // -------------------------------------------------------------------------
     // GATE 1: retrieval (single query for simple route).
     // -------------------------------------------------------------------------
-    const searcher = createSearcher(assistant)
+    const searcher = input.retrievalMode === "sag" ? createSearcher(assistant, "sag") : createSearcher(assistant)
     const searchInStage = (query: Query, options: SearchOptions, round: number) => {
       const run = () => searcher.search(query, options)
       return input.runInAnswerStage
@@ -646,6 +656,7 @@ export function createSimpleKnowledgeMastraRunner(
     // second time). A hybrid selection has nothing to widen, so it is not
     // retried.
     if (
+      input.retrievalMode !== "sag" &&
       resultGroups[0].length === 0 &&
       selectedTool &&
       selectedTool !== "semantic_lexical_hybrid"
@@ -670,12 +681,14 @@ export function createSimpleKnowledgeMastraRunner(
 
     // Build the initial retrieval trace data (aggregated; final state).
     const channelStatuses = Object.fromEntries(
-      (["vector", "bm25", "graph", "web"] as const).map((channel) => [
+      (input.retrievalMode === "sag" ? ["bm25", "attachment", "faq", "web"] as const : ["vector", "bm25", "graph", "web"] as const).map((channel) => [
         channel,
         unavailableChannels.has(channel) ? "unavailable" : "completed",
       ])
     )
     let retrievalTrace: RetrievalTraceData = {
+      ...sagTrace,
+      ...(outcome.sagHops === undefined ? {} : { sagHops: outcome.sagHops }),
       channelStatuses,
       resultCount: resultGroups.reduce((sum, group) => sum + group.length, 0),
       selectedEvidenceIds: [],
@@ -691,11 +704,12 @@ export function createSimpleKnowledgeMastraRunner(
         ? { unselectedChannels: outcome.unselectedChannels }
         : {}),
     }
-    input.onStageProgress?.("retrieval", { status: "completed", round: 1, data: { resultCount: retrievalTrace.resultCount } })
+    input.onStageProgress?.("retrieval", { status: "completed", round: 1, data: { resultCount: retrievalTrace.resultCount, ...sagTrace } })
+    dispatchAnswerRun({ type: "RETRIEVED" })
 
     // Insufficient retrieval check (T11 #5: terminal insufficient_retrieval).
     if (retrievalAttempted && !retrievalAvailable) {
-      advance({ type: "retrieval_finished", result: "unavailable" })
+      dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_retrieval" })
       return {
         reply: INSUFFICIENT_RETRIEVAL_MESSAGE,
         status: "insufficient_retrieval",
@@ -733,7 +747,7 @@ export function createSimpleKnowledgeMastraRunner(
 
     // Empty Evidence check (T11 #3: cannot complete without usable Evidence).
     if (evidence.length === 0) {
-      advance({ type: "retrieval_finished", result: "empty" })
+      dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_evidence" })
       const evidenceReason: AnswerDegradationReason =
         allResults.length === 0 ? "no_results" : "no_context_evidence"
       return {
@@ -752,8 +766,6 @@ export function createSimpleKnowledgeMastraRunner(
         validationTrace: {},
       }
     }
-
-    advance({ type: "retrieval_finished", result: "usable" })
 
     // -------------------------------------------------------------------------
     // GATE 2: context assembly (T11 #2: bounded Context representation).
@@ -849,7 +861,6 @@ export function createSimpleKnowledgeMastraRunner(
       }),
       signal
     )
-    advance({ type: "context_prepared" })
     context = initial.context
     material = initial.material
     compression = initial.compression
@@ -860,6 +871,7 @@ export function createSimpleKnowledgeMastraRunner(
     }
     input.onStageProgress?.("context", { status: "completed", round: 1, data: { phase: "assembly", evidenceCount: evidence.length, contextLength: context.length } })
     input.onStageProgress?.("context", { round: 1, data: { phase: "draft", evidenceCount: evidence.length } })
+    dispatchAnswerRun({ type: "CONTEXT_READY" })
 
     // -------------------------------------------------------------------------
     // GATE 3: answer draft (LLM stream). Draft tokens are withheld until the
@@ -901,7 +913,7 @@ export function createSimpleKnowledgeMastraRunner(
     try {
       referencesForReply(initialAnswer, evidence)
     } catch {
-      advance({ type: "draft_checked", draft: { reply: initialAnswer, tokens: initialTokens, evidence }, citations: "invalid" })
+      dispatchAnswerRun({ type: "TERMINATE", status: "invalid_citation" })
       return {
         reply: publicTerminalCopy("invalid_citation"),
         status: "invalid_citation",
@@ -925,24 +937,27 @@ export function createSimpleKnowledgeMastraRunner(
       initialCitationIds,
       initialOrdering ? [initialOrdering] : []
     )
-    advance({ type: "draft_checked", draft: { reply: initialAnswer, tokens: initialTokens, evidence }, citations: "valid" })
+    dispatchAnswerRun({ type: "DRAFT_READY" })
+    let fullAnswer = initialAnswer
+    let draftTokens: string[] = [...initialTokens]
     let validationTrace: ValidationTraceData = {}
 
     // -------------------------------------------------------------------------
     // GATE 4: validation loop (≤3 rounds, with correction retrieval).
     // -------------------------------------------------------------------------
     const seenGapQueries = new Set<string>()
+    let approvedBasis: AnswerBasis | undefined
     let terminalDegradation: AnswerDegradation = {
       status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
       unavailableChannels: [...unavailableChannels],
     }
 
-    while (control.state.kind === "validating") {
-      const { round, candidate } = control.state
-      input.onStageProgress?.("validation", { round, data: { round } })
+    while (canValidateAnswerRun(answerRun)) {
+      const round = answerValidationRoundOf(answerRun)
+      input.onStageProgress?.("validation", { round: round + 1, data: { round: round + 1 } })
       const verdict = await abortable(
         validator.validate(
-          candidate.reply,
+          fullAnswer,
           [
             { role: "user", content: effectiveMessage },
             { role: "system", content: context },
@@ -952,11 +967,15 @@ export function createSimpleKnowledgeMastraRunner(
         ),
         signal
       )
-      validationTrace = { round, passed: verdict.passed }
-      input.onStageProgress?.("validation", { status: "completed", round, data: validationTrace })
+      validationTrace = { round: round + 1, passed: verdict.passed }
+      input.onStageProgress?.("validation", { status: "completed", round: round + 1, data: validationTrace })
 
-      const validated = advance({ type: "validation_finished", verdict })
-      if (validated.kind === "approved") break
+      if (verdict.passed) {
+        dispatchAnswerRun({ type: "APPROVED" })
+        approvedBasis = verdict.answerBasis
+        break
+      }
+      dispatchAnswerRun({ type: "VALIDATION_FAILED" })
 
       // Replan: produce gap queries for correction retrieval.
       const rawGapQueries = await abortable(replanner.replan(verdict), signal)
@@ -967,12 +986,45 @@ export function createSimpleKnowledgeMastraRunner(
         return true
       })
 
-      const planned = advance({
-        type: "gaps_planned",
-        result: gapQueries.length > 0 ? "queries_available" : "exhausted",
-      })
-      if (planned.kind !== "retrieving") break
-      const correctionRound = planned.attempt.kind === "validate" ? planned.attempt.round : 4
+      if (gapQueries.length === 0) {
+        // Gap queries exhausted → handoff_required (if enabled) or insufficient_evidence.
+        if (handoffStore && resolveTenantId) {
+          checkAbort(signal, "GATE 6 (before handoff persistence)")
+          const handoffCase = handoffStore.create({
+            runId,
+            tenantId,
+            subjectId: accessContext.subjectId,
+            sessionId,
+            reasonCode: "insufficient_evidence",
+            userRequest: effectiveMessage,
+            conversationSummary: summarizeConversationForHandoff(
+              recentTurns,
+              conversationSummary
+            ),
+            evidenceIds: evidence.map(({ id }) => id),
+            traceReference: runId,
+          })
+          // PL-01 AC04: "已转交人工" is only publishable when the case exists;
+          // a refused persistence stays honest as 证据不足.
+          dispatchAnswerRun({
+            type: "TERMINATE",
+            status: handoffCase ? "handoff_required" : "insufficient_evidence",
+          })
+          terminalDegradation = {
+            status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
+            unavailableChannels: [...unavailableChannels],
+            reason: "coverage_not_met",
+          }
+        } else {
+          dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_evidence" })
+          terminalDegradation = {
+            status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
+            unavailableChannels: [...unavailableChannels],
+            reason: "coverage_not_met",
+          }
+        }
+        break
+      }
 
       // Correction retrieval: run searcher.search for each gap query.
       let anyNewResults = false
@@ -984,7 +1036,7 @@ export function createSimpleKnowledgeMastraRunner(
       // tail of `accumulatedResults`, where the assembler's insertion-order
       // budget walk left them no tokens at all.
       const gapResultsForRound: RetrievalResult[] = []
-      input.onStageProgress?.("retrieval", { round: correctionRound, data: { correction: true } })
+      input.onStageProgress?.("retrieval", { round: round + 2, data: { correction: true, ...sagTrace } })
       for (const gapQuery of gapQueries) {
         const correctionOutcome = await abortable(
           searchInStage(gapQuery, {
@@ -1013,20 +1065,56 @@ export function createSimpleKnowledgeMastraRunner(
         gapResultsForRound.push(...correctionOutcome.results)
         anyNewResults = true
       }
-      input.onStageProgress?.("retrieval", { status: "completed", round: correctionRound, data: { correction: true, resultCount: gapResultsForRound.length } })
+      input.onStageProgress?.("retrieval", { status: "completed", round: round + 2, data: { correction: true, resultCount: gapResultsForRound.length, ...sagTrace } })
 
-      const retrieved = advance({
-        type: "retrieval_finished",
-        result: correctionInsufficient ? "unavailable" : anyNewResults ? "usable" : "empty",
-      })
       if (correctionInsufficient) {
+        dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_retrieval" })
         terminalDegradation = {
           status: "insufficient",
           unavailableChannels: [...unavailableChannels],
         }
         break
       }
-      if (retrieved.kind === "handoff_pending") break
+
+      if (!anyNewResults) {
+        // No new evidence from any gap query → exhausted.
+        if (handoffStore && resolveTenantId) {
+          checkAbort(signal, "GATE 6 (before handoff persistence)")
+          const handoffCase = handoffStore.create({
+            runId,
+            tenantId,
+            subjectId: accessContext.subjectId,
+            sessionId,
+            reasonCode: "insufficient_evidence",
+            userRequest: effectiveMessage,
+            conversationSummary: summarizeConversationForHandoff(
+              recentTurns,
+              conversationSummary
+            ),
+            evidenceIds: evidence.map(({ id }) => id),
+            traceReference: runId,
+          })
+          // PL-01 AC04: "已转交人工" is only publishable when the case exists;
+          // a refused persistence stays honest as 证据不足.
+          dispatchAnswerRun({
+            type: "TERMINATE",
+            status: handoffCase ? "handoff_required" : "insufficient_evidence",
+          })
+          terminalDegradation = {
+            status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
+            unavailableChannels: [...unavailableChannels],
+            reason: "coverage_not_met",
+          }
+        } else {
+          dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_evidence" })
+          terminalDegradation = {
+            status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
+            unavailableChannels: [...unavailableChannels],
+            reason: "coverage_not_met",
+          }
+        }
+        break
+      }
 
       // Rebuild Evidence + Context from the accumulated results, then
       // regenerate the draft.
@@ -1043,7 +1131,7 @@ export function createSimpleKnowledgeMastraRunner(
       evidence = buildEvidence(accumulatedResults)
       const correctionCandidates = selection.candidates
       const correctionCitationIds = citationIdsByChunk(evidence)
-      input.onStageProgress?.("context", { round: correctionRound, data: { phase: "assembly", evidenceCount: evidence.length } })
+      input.onStageProgress?.("context", { round: round + 2, data: { phase: "assembly", evidenceCount: evidence.length } })
       // PT-04 AC06: even selected-first, a gap item longer than the whole
       // budget cannot be admitted. Record it as an explicit omission so no
       // layer can present the correction as covered — the existing validation
@@ -1085,7 +1173,6 @@ export function createSimpleKnowledgeMastraRunner(
         }),
         signal
       )
-      advance({ type: "context_prepared" })
       context = prepared.context
       material = prepared.material
       compression = prepared.compression
@@ -1124,8 +1211,8 @@ export function createSimpleKnowledgeMastraRunner(
         ...compressionTraceFields(prepared),
         ...(gapFactOmissions.length > 0 ? { gapFactOmissions } : {}),
       }
-      input.onStageProgress?.("context", { status: "completed", round: correctionRound, data: { phase: "assembly", evidenceCount: evidence.length, contextLength: context.length } })
-      input.onStageProgress?.("context", { round: correctionRound, data: { phase: "draft", evidenceCount: evidence.length } })
+      input.onStageProgress?.("context", { status: "completed", round: round + 2, data: { phase: "assembly", evidenceCount: evidence.length, contextLength: context.length } })
+      input.onStageProgress?.("context", { round: round + 2, data: { phase: "draft", evidenceCount: evidence.length } })
 
       // Regenerate draft from the rebuilt context.
       const regenMessages: AgentMessage[] = [
@@ -1152,12 +1239,12 @@ export function createSimpleKnowledgeMastraRunner(
       // final snapshot, and earlier rounds' evidence is never merged into it.
       describeGenerationContext()
       contextTrace.phase = "draft"
-      input.onStageProgress?.("context", { status: "completed", round: correctionRound, data: { phase: "draft", evidenceCount: evidence.length } })
+      input.onStageProgress?.("context", { status: "completed", round: round + 2, data: { phase: "draft", evidenceCount: evidence.length } })
       // Citation check on regenerated draft (T11 #4).
       try {
         referencesForReply(regenAnswer, evidence)
       } catch {
-        advance({ type: "draft_checked", draft: { reply: regenAnswer, tokens: regenTokens, evidence }, citations: "invalid" })
+        dispatchAnswerRun({ type: "TERMINATE", status: "invalid_citation" })
         terminalDegradation = {
           status: "insufficient",
           unavailableChannels: [...unavailableChannels],
@@ -1165,18 +1252,21 @@ export function createSimpleKnowledgeMastraRunner(
         }
         break
       }
+      fullAnswer = regenAnswer
+      draftTokens = [...regenTokens]
       // Ticket 01: the regenerated draft was accepted — commit its context as
       // the final generation context (overwrites the previous round).
       // PT-04: this list is the gap-first merge of two retrievals, so its
       // ordering label is the honest aggregation, never a dedicated rerank.
       commitFinalContext(correctionCandidates, correctionCitationIds, correctionOrderings, true)
-      advance({ type: "draft_checked", draft: { reply: regenAnswer, tokens: regenTokens, evidence }, citations: "valid" })
+      dispatchAnswerRun({ type: "DRAFT_REGENERATED" })
     }
 
     // -------------------------------------------------------------------------
     // GATE 5/6: publish or handoff.
     // -------------------------------------------------------------------------
-    if (control.state.kind === "handoff_pending") {
+    if (!isAnswerRunApproved(answerRun) && answerTerminalStatusOf(answerRun) === null) {
+      // 3 rounds expired without approval and without gap-query exhaustion.
       if (handoffStore && resolveTenantId) {
         checkAbort(signal, "GATE 6 (before handoff persistence)")
         const handoffCase = handoffStore.create({
@@ -1193,14 +1283,17 @@ export function createSimpleKnowledgeMastraRunner(
           evidenceIds: evidence.map(({ id }) => id),
           traceReference: runId,
         })
-        advance({ type: "handoff_finished", result: handoffCase ? "created" : "unavailable" })
+        dispatchAnswerRun({
+          type: "TERMINATE",
+          status: handoffCase ? "handoff_required" : "insufficient_evidence",
+        })
         terminalDegradation = {
           status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
           unavailableChannels: [...unavailableChannels],
           reason: "coverage_not_met",
         }
       } else {
-        advance({ type: "handoff_finished", result: "unavailable" })
+        dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_evidence" })
         terminalDegradation = {
           status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
           unavailableChannels: [...unavailableChannels],
@@ -1209,11 +1302,12 @@ export function createSimpleKnowledgeMastraRunner(
       }
     }
 
-    if (control.state.kind === "resolved" && control.state.outcome.kind === "refused") {
+    if (!isAnswerRunApproved(answerRun)) {
       // Terminal non-completed path: do NOT save validated turns (T10 #2 invariant).
+      const terminalStatus = answerTerminalStatusOf(answerRun)!
       return {
-        reply: publicTerminalCopy(control.state.outcome.status),
-        status: control.state.outcome.status,
+        reply: publicTerminalCopy(terminalStatus),
+        status: terminalStatus,
         references: [],
         degradation: terminalDegradation,
         tokens: [],
@@ -1225,14 +1319,13 @@ export function createSimpleKnowledgeMastraRunner(
     }
 
     // Approved: final citation check (T11 #3: at least one valid Citation).
-    if (control.state.kind !== "approved") throw new Error("Knowledge answer did not reach approval")
-    const finalReferences = referencesForReply(control.state.candidate.reply, [...control.state.candidate.evidence])
-    const publication = advance({ type: "publication_checked", references: finalReferences })
-    if (publication.kind === "resolved" && publication.outcome.kind === "refused") {
+    const finalReferences = referencesForReply(fullAnswer, evidence)
+    if (finalReferences.length === 0) {
+      dispatchAnswerRun({ type: "TERMINATE", status: "insufficient_evidence" })
       return {
         reply: publicTerminalCopy("insufficient_evidence"),
-        status: publication.outcome.status,
-        references: [],
+        status: "insufficient_evidence",
+        references: finalReferences,
         degradation: {
           status: "insufficient",
           unavailableChannels: [...unavailableChannels],
@@ -1246,8 +1339,7 @@ export function createSimpleKnowledgeMastraRunner(
       }
     }
 
-    if (publication.kind !== "ready_to_commit") throw new Error("Knowledge answer is not ready to commit")
-    const { answer } = publication
+    // Save validated turns + trigger summarization (T10 #2: only completed turns).
     let summarization: SummarizationOutcome = { outcome: "skipped" }
     if (conversationStore) {
       checkAbort(signal, "GATE 5 (before validated turn persistence)")
@@ -1257,12 +1349,9 @@ export function createSimpleKnowledgeMastraRunner(
         tenantId,
         runId,
         effectiveMessage,
-        answer.reply,
+        fullAnswer,
         clock
       )
-    }
-    advance({ type: "answer_committed" })
-    if (conversationStore) {
       summarization = await triggerSummarization(
         conversationStore,
         summarizer,
@@ -1272,18 +1361,19 @@ export function createSimpleKnowledgeMastraRunner(
       )
     }
 
-    const answerBasis = answer.answerBasis
+    const answerBasis = bindAnswerBasis(approvedBasis, finalReferences)
     if (answerBasis) validationTrace = { ...validationTrace, answerBasis }
+    dispatchAnswerRun({ type: "PUBLISHED" })
 
     return {
-      reply: answer.reply,
+      reply: fullAnswer,
       status: "completed",
-      references: [...answer.references],
+      references: finalReferences,
       degradation: {
         status: degradationWasObserved(unavailableChannels, retrievalTrace.degradedReasons) ? "partial" : "none",
         unavailableChannels: [...unavailableChannels],
       },
-      tokens: [...answer.tokens],
+      tokens: draftTokens,
       routeTrace: buildRouteTrace(),
       retrievalTrace,
       contextTrace,

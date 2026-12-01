@@ -38,6 +38,7 @@ export interface SessionRouterOptions {
   betterAuthJwks?: () => Promise<unknown>
   /** True when this private workspace still has to configure embedding. */
   requiresEmbeddingSetup?: (ctx: AccessContext) => boolean
+  jevConfigured?: (ctx: AccessContext) => boolean
 }
 
 function resolveContext(res: Response): AccessContext {
@@ -61,6 +62,7 @@ export function createSessionRouter(options: SessionRouterOptions): Router {
       // scope-derived role — to decide whether the admin console exists. A
       // context without the flag reads as a plain user (fail closed).
       operator: ctx.operator === true,
+      ...(options.jevConfigured ? { jevConfigured: options.jevConfigured(ctx) } : {}),
       ...(options.requiresEmbeddingSetup
         ? { requiresEmbeddingSetup: options.requiresEmbeddingSetup(ctx) }
         : {}),

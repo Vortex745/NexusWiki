@@ -96,6 +96,8 @@ export function startWorker(options: {
               console.log(`[worker] Task ${result.taskId} completed`)
             } else if (result.cancelled) {
               console.log(`[worker] Task ${result.taskId} cancelled`)
+            } else if (result.deferred) {
+              continue
             } else {
               console.error(`[worker] Task ${result.taskId} failed: ${result.error}`)
             }

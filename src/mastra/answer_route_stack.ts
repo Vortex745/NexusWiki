@@ -47,7 +47,6 @@ import { RouterImpl } from "../retrieval/router/router"
 import { TypeSafeRouter } from "../retrieval/router/typesafe_router"
 import type { Router } from "../retrieval/router/interface"
 import { executeDecisionCall } from "../runtime/decision_call"
-import type { SearcherImpl } from "../retrieval/search/searcher"
 import { ContextAssemblerImpl } from "../retrieval/context/assembler"
 import { PlannerImpl } from "../retrieval/planner/planner"
 import { ComplexLoopControllerImpl } from "../retrieval/complex_loop"
@@ -57,7 +56,6 @@ import { RePlannerImpl } from "../critic/replanner/replanner"
 import type { AccessContext } from "../access/context"
 import { singleTenantAccessContext } from "../access/context"
 import type { AgentMessage } from "../types"
-import type { AssistantRunSnapshot } from "../assistants/assistant_service"
 import type { FaqEntryService } from "../faq/faq_entry_service"
 import type { MemoryProfileStore } from "../memory/memory_profile_store"
 import type { DB } from "../ingestion/tracking/db"
@@ -119,7 +117,7 @@ export interface AnswerRouteStackContext {
    * The retrieval stack's searcher factory — the only thing a knowledge route
    * needs to know about retrieval.
    */
-  createSearcher: (assistant?: AssistantRunSnapshot) => SearcherImpl
+  createSearcher: import("./answer_retrieval_stack").AnswerRetrievalStack["createSearcher"]
   conversationStore: ConversationStore
   handoffStore: HandoffStore
   /**

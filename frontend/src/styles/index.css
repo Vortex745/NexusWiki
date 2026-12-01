@@ -1,6 +1,32 @@
 @import "tailwindcss";
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/inter";
+
+/* Self-hosted fonts, licenses beside the files in frontend/public/fonts/.
+   Latin carries Allo (variable, wght 100-900; oblique file covers italic at
+   400). CJK falls through to the Noto Sans SC subset (GB2312 + ASCII, wght
+   variable 100-900; regenerate via scripts/subset-cjk-font.py). */
+@font-face {
+  font-family: "Allo";
+  src: url("/fonts/AlloVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Allo";
+  src: url("/fonts/Allo-Oblique.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+/* Noto Sans SC is licensed under SIL OFL 1.1,
+   /fonts/Noto-Sans-SC-OFL-1.1.txt. */
+@font-face {
+  font-family: "Noto Sans SC";
+  src: url("/fonts/NotoSansSC-subset.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
 /* Existing theme ownership uses the .dark class on <html>. */
 @custom-variant dark (&:where(.dark, .dark *));
@@ -9,9 +35,6 @@
    names are the application's own vocabulary; foundation owns the values and
    flips them for dark mode via [data-theme]. */
 @theme {
-  --font-sans:
-    Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   /* Mono carries machine-generated identifiers only: file names, commands,
      diff counts, sequence numbers, timings. */
   --font-mono:
@@ -846,8 +869,8 @@
 @theme inline {
   --font-heading: var(--font-display);
   --font-sans:
-    "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    "Allo", "Noto Sans SC", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   /* App-owned radius scale (base 0.625rem); the rounded-* utilities resolve
      against it. */
   --radius-sm: calc(var(--radius-base) * 0.6);

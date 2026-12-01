@@ -22,7 +22,7 @@
 
 import type { Client as ElasticsearchClient } from "@elastic/elasticsearch"
 import type OpenAI from "openai"
-import { resolveChunkIndexName, type AppConfig } from "../config"
+import { resolveChunkIndexName, SAG_DEFAULTS, type AppConfig } from "../config"
 import type { DB } from "../ingestion/tracking/db"
 import { PageIndexRepository } from "../ingestion/tracking/page_index_repo"
 import { ActiveVersionRepository } from "../ingestion/tracking/active_version_repo"
@@ -35,13 +35,20 @@ import {
   createDedicatedReranker,
   type Reranker,
 } from "../retrieval/search/dedicated_reranker"
-import type { AttachmentSearchOperations, WebEvidenceOperations } from "../types/retrieval"
+import type { AttachmentSearchOperations, RetrievalMode, WebEvidenceOperations } from "../types/retrieval"
 import type { FaqEntryService } from "../faq/faq_entry_service"
 import { createFaqEvidenceOperations } from "../faq/faq_evidence"
 import type { AssistantRunSnapshot } from "../assistants/assistant_service"
 import type { TracingRuntime } from "../tracing/contract"
 
+import { SINGLE_TENANT_TENANT } from "../access/context"
+import type { ModelProfileCredentials } from "../models/profiles"
+import { EsSagLexicalStore } from "../retrieval/sag/es_lexical"
+import { SagSearcher } from "../retrieval/sag/sag_searcher"
+import type { Searcher } from "../retrieval/search/interface"
+
 export interface AnswerRetrievalStackContext {
+  resolveJevCredentials?: (tenantId: string) => ModelProfileCredentials
   /** Read for the RERANK_* surface and the embedding profile only. */
   config: AppConfig
   db: DB
@@ -76,7 +83,7 @@ export interface AnswerRetrievalStack {
    */
   searchOperations: SearchOperations
   /** The searcher factory the knowledge routes call, per assistant snapshot. */
-  createSearcher(assistant?: AssistantRunSnapshot): SearcherImpl
+  createSearcher(assistant?: AssistantRunSnapshot, mode?: RetrievalMode): Searcher
   /** Model name for the frozen profile snapshot, or null when unrouted. */
   rerankModel: string | null
 }
@@ -144,7 +151,33 @@ export function createAnswerRetrievalStack(
 
   return {
     searchOperations,
-    createSearcher: (assistant) => buildSearcher(searcherOperationsFor(assistant)),
+    createSearcher: (assistant, mode) => {
+      const operations = searcherOperationsFor(assistant)
+      if (mode !== "sag") return buildSearcher(operations)
+      return new SagSearcher({
+        lexical: new EsSagLexicalStore(elasticsearch, resolveChunkIndexName(operations.chunkIndexName, cfg), () => activeVersionRepo.getActiveDocIds()),
+        loadParents: operations.loadParents.bind(operations),
+        resolveJevConfig: (access) => {
+          const credentials = context.resolveJevCredentials?.(access?.tenantId ?? SINGLE_TENANT_TENANT)
+          if (!credentials?.apiKey || !credentials.baseUrl || !credentials.model) return null
+          return {
+            ...credentials,
+            contextTokens: cfg.sagJevContextTokens ?? SAG_DEFAULTS.sagJevContextTokens,
+            concurrency: cfg.sagJevConcurrency ?? SAG_DEFAULTS.sagJevConcurrency,
+            timeoutMs: cfg.sagJevTimeoutMs ?? SAG_DEFAULTS.sagJevTimeoutMs,
+          }
+        },
+        candidateK: cfg.sagCandidateK ?? SAG_DEFAULTS.sagCandidateK,
+        seedK: cfg.sagSeedK ?? SAG_DEFAULTS.sagSeedK,
+        expansionTermLimit: cfg.sagExpansionTermLimit ?? SAG_DEFAULTS.sagExpansionTermLimit,
+        maxHops: cfg.sagMaxHops ?? SAG_DEFAULTS.sagMaxHops,
+        topK: cfg.sagTopK ?? SAG_DEFAULTS.sagTopK,
+        attachments,
+        faq: faqEvidence,
+        web,
+        tracing: context.tracing,
+      })
+    },
     rerankModel: reranker?.model ?? null,
   }
 }

@@ -108,7 +108,7 @@ function abortError(message: string): Error {
  * a finally block) — but the awaiting stage rejects promptly, converging
  * cancellation to the single AbortError terminal.
  */
-function raceAbort<T>(
+export function raceAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
   message: string
@@ -202,7 +202,7 @@ export function knowledgeBaseFilter(scope?: RetrievalScope): Array<Record<string
  * everything". Channels that enforce scope return zero evidence immediately,
  * before any embedding or search call is issued.
  */
-function hasNoKnowledgeContext(scope?: RetrievalScope): boolean {
+export function hasNoKnowledgeContext(scope?: RetrievalScope): boolean {
   return scope !== undefined && scope.knowledgeBaseIds.length === 0
 }
 
@@ -293,6 +293,7 @@ export function filterProvenanceByAccessContext<P extends { tenantId?: string; a
 }
 
 export interface SearchOperations {
+  readonly chunkIndexName?: string
   vectorSearch(query: Query, topK: number, hypothesis?: string, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   bm25Search(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   graphSearch(query: Query, topK: number, seeds?: string[], accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
@@ -332,6 +333,10 @@ export class RuntimeSearchOperations implements SearchOperations {
 
   private get indexName(): string {
     return resolveChunkIndexName(this.dependencies.indexName)
+  }
+
+  get chunkIndexName(): string {
+    return this.indexName
   }
 
   private activeTermsFilter(): Array<Record<string, unknown>> {

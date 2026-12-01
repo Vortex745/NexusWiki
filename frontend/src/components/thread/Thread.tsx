@@ -61,6 +61,7 @@ import { ATTACHMENT_ACCEPT } from "../../lib/constants"
 import type { ReasoningEffort } from "../../../../src/types/answer"
 import { SplitButton } from "../arc/split-button/split-button"
 import { useAppShell } from "../../runtime/AppShellContext"
+import { useSignedInSession } from "../../runtime/SessionContext"
 import { Icon, SwapIcon } from "../ui/Icon"
 import { TooltipIconButton } from "../ui/TooltipIconButton"
 import { BranchPicker } from "./BranchPicker"
@@ -389,12 +390,53 @@ function ComposerSurface({
             className="max-h-40 min-h-9 w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-ink outline-none placeholder:text-faint md:text-[15px]"
           />
         </ComposerPrimitive.Input>
+        <RetrievalModeControl />
         <ReasoningEffortControl />
         <div className="flex flex-none items-center pr-0.5">
           <ComposerAction />
         </div>
       </div>
     </div>
+  )
+}
+
+function RetrievalModeControl() {
+  const { isRunning, retrievalMode } = useConversation()
+  const jevConfigured = useSignedInSession()?.jevConfigured === true
+  const { openSagJevWarning } = useAppShell()
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    if (isRunning) setOpen(false)
+  }, [isRunning])
+
+  const label = retrievalMode === "sag" ? "SAG" : "默认"
+  return (
+    <span data-retrieval-mode={retrievalMode} className="flex-none">
+      <SplitButton
+        merged
+        variant="secondary"
+        compact
+        label={label}
+        mainAriaLabel={`检索模式：${label}`}
+        disabled={isRunning}
+        open={open && !isRunning}
+        onOpenChange={setOpen}
+        actions={(["default", "sag"] as const).map((mode) => ({
+          label: mode === "sag" ? "SAG 检索" : "默认检索",
+          icon: mode === retrievalMode ? <Icon data-icon="inline-start" icon={Check} /> : undefined,
+          disabled: isRunning,
+          onSelect: () => {
+            if (mode === "sag" && !jevConfigured) {
+              conversationStore.setRetrievalMode("default")
+              openSagJevWarning()
+              return
+            }
+            conversationStore.setRetrievalMode(mode)
+          },
+        }))}
+      />
+    </span>
   )
 }
 

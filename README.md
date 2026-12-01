@@ -23,7 +23,7 @@ NexusWiki 是一个基于大模型的 RAG 知识助手平台。它将 **向量�
 | --- | --- |
 | 前端 | React 19 · TanStack Start（SPA）· TanStack Router · TanStack Query · Vite · Tailwind CSS · Radix UI |
 | 后端 | Node.js · TypeScript · Express · Mastra · MCP |
-| 检索 | 向量 · BM25 · RRF 融合排序 · Rerank · PageIndex |
+| 检索 | 向量 · BM25 · RRF 融合排序 · Rerank · PageIndex · SAG（可选，基于 Jev 协议模型） |
 | 存储 | Elasticsearch · Neo4j · SQLite · Drizzle（认证表）· Better Auth |
 | 文档解析 | WeKnora DocReader · PyMuPDF · MarkItDown · 火山引擎 OCR（可选） |
 | 可观测 | OpenTelemetry · Langfuse（可选）· Pino |
@@ -56,8 +56,8 @@ Copy-Item .env.example .env
 | 对话模型 | `OPENAI_API_KEY` · `OPENAI_BASE_URL` · `OPENAI_CHAT_MODEL` | 使用兼容 OpenAI 接口的模型服务 |
 | 向量模型 | `EMBEDDING_API_KEY` · `EMBEDDING_BASE_URL` · `EMBEDDING_MODEL` · `EMBEDDING_DIMENSIONS` | 密钥和地址留空时沿用对话服务；向量维度需与模型一致 |
 | 专用重排（可选） | `RERANK_API_KEY` · `RERANK_BASE_URL` · `RERANK_MODEL` | 未配置时使用融合排序，并报告重排未启用 |
-| 决策模型（可选） | `DECISION_API_KEY` · `DECISION_BASE_URL` · `DECISION_MODEL` | 用于澄清与补充检索决策；未配置时使用对话模型 |
-| 本地登录（可选） | `DEMO_OIDC=1` · `ADMIN_LOGIN_ID` · `ADMIN_LOGIN_PASSWORD` | 启用本地账号登录并设置管理员凭据 |
+| 决策模型（可选） | `DECISION_PROVIDER` · `TYPESAFE_BASE_URL` · `TYPESAFE_API_KEY` · `TYPESAFE_MODEL` | 默认 `chat` 复用对话模型。配置 TypeSafe/Jev 凭据后可启用路由决策与聊天栏 SAG 检索模式，调优参数 `SAG_*` 见 `.env.example` |
+| 本地登录（可选） | `DEMO_OIDC=1` · `ADMIN_LOGIN_ID` · `ADMIN_LOGIN_PASSWORD` · `BETTER_AUTH_SECRET` | 启用本地账号登录并设置管理员凭据。`BETTER_AUTH_SECRET` 必填，至少 32 位随机字符。可选 `BETTER_AUTH_URL` 默认 `http://127.0.0.1:${API_PORT}` |
 
 示例配置使用 `MASTRA_RUNTIME_MODE=limited` 进行本地运行。Compose 会设置容器内的数据库地址与解析器路径，无需填写宿主机地址。
 
@@ -157,10 +157,13 @@ npm run demo:reset
 安装后可执行以下检查，均不需要测试票据或本地开发记录：
 
 ```bash
+npm run lint
 npm run build
 npm run typecheck:web
 npm run build:web
 ```
+
+`npm run lint` 只检查 `src/` 下的后端与 agent 代码。存量告警以 `.oxlintrc.json` 里的额度为上限，超出即失败，因此新增违规会被拦下。
 
 `npm run docreader:check` 用于检查已启动的 DocReader；`npm run migrate:chunks -- --source OLD --target NEW --report .tmp/chunk-migration.json` 默认仅预览索引迁移。添加 `--apply` 才执行迁移。`npm run release:promotion-check -- ARTIFACT REVISION` 只校验已有发布凭据；生产启动门禁仍然保留。
 
@@ -174,6 +177,9 @@ npm run build:web
 - [WeKnora](https://github.com/Tencent/WeKnora) — DocReader 文档解析服务
 - [MarkItDown](https://github.com/microsoft/markitdown) — Office 文档转换
 - [PyMuPDF](https://github.com/pymupdf/PyMuPDF) — PDF 提取与页面预览
+- [Allo](https://github.com/joshpuckett/allo) 提供拉丁字体，采用 SIL OFL-1.1 许可
+- [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 提供中文字体，由 Google / Adobe 提供，采用 SIL OFL-1.1 许可
+- SAG 提供可选检索实现，采用 MIT 许可，见 [SAG-Wiki-LICENSE.txt](src/retrieval/sag/SAG-Wiki-LICENSE.txt)
 
 ---
 

@@ -15,6 +15,17 @@
  *   extracted verbatim to preserve behavior.
  */
 
+import {
+  RUN_MACHINE_ID,
+  initialRunSnapshot,
+  isRunActive,
+  nextRunSnapshot,
+  runPhaseOf,
+  type RunEvent,
+  type RunPhase,
+  type RunSnapshot,
+} from "./run-machine"
+
 export type MessageRole = "user" | "assistant"
 export type MessageStatus = "running" | "complete" | "error"
 
@@ -219,9 +230,10 @@ export interface Conversation {
   save(): void
 
   isRunning(): boolean
-  startRun(): void
+  startRun(context?: RunContext): void
   completeRun(): void
   cancelRun(): void
+  requestCancelRun(): void
 
   getSidebarCollapsed(): boolean
   setSidebarCollapsed(collapsed: boolean): void
@@ -444,9 +456,26 @@ export class LocalStorageConversationStorage implements ConversationStorage {
   }
 }
 
+export interface RunContext {
+  runId: string
+  sessionId: string
+}
+
+export interface RunTransition {
+  machineId: typeof RUN_MACHINE_ID
+  event: RunEvent["type"]
+  fromState: RunPhase
+  toState: RunPhase
+  occurredAt: string
+  stateDurationMs: number
+  runId: string | null
+  sessionId: string | null
+}
+
 export interface ConversationOptions {
   storage?: ConversationStorage
   now?: () => Date
+  onRunTransition?: (transition: RunTransition) => void
 }
 
 export class ConversationImpl implements Conversation {
@@ -456,11 +485,16 @@ export class ConversationImpl implements Conversation {
   private sidebarCollapsed: boolean
   private readonly storage: ConversationStorage
   private readonly now: () => Date
-  private running = false
+  private readonly onRunTransition?: (transition: RunTransition) => void
+  private runSnapshot: RunSnapshot = initialRunSnapshot()
+  private runContext: RunContext | null = null
+  private runStateEnteredAt: number
 
   constructor(options: ConversationOptions = {}) {
     this.storage = options.storage ?? new InMemoryConversationStorage()
     this.now = options.now ?? (() => new Date())
+    this.onRunTransition = options.onRunTransition
+    this.runStateEnteredAt = this.now().getTime()
     const persisted = this.load()
     this.threads = persisted.threads
     this.activeThreadId = persisted.activeThreadId
@@ -714,7 +748,7 @@ export class ConversationImpl implements Conversation {
     this.storage.save({
       threads: this.threads.map((thread) => ({
         ...thread,
-        messages: thread.messages.map(({ prompt, ...rest }) => rest),
+        messages: thread.messages.map(({ prompt: _prompt, ...rest }) => rest),
       })),
       activeThreadId: this.activeThreadId,
       streamEnabled: this.streamEnabled,
@@ -723,19 +757,51 @@ export class ConversationImpl implements Conversation {
   }
 
   isRunning(): boolean {
-    return this.running
+    return isRunActive(this.runSnapshot)
   }
 
-  startRun(): void {
-    this.running = true
+  startRun(context?: RunContext): void {
+    this.dispatchRunEvent({ type: "START" }, context)
   }
 
   completeRun(): void {
-    this.running = false
+    this.dispatchRunEvent({ type: "SETTLED" })
   }
 
+  /** Legacy contract: release the run gate immediately. */
   cancelRun(): void {
-    this.running = false
+    this.dispatchRunEvent({ type: "SETTLED" })
+  }
+
+  /** Record a cancel request; the gate stays held until the run settles. */
+  requestCancelRun(): void {
+    this.dispatchRunEvent({ type: "CANCEL_REQUESTED" })
+  }
+
+  private dispatchRunEvent(event: RunEvent, context?: RunContext): void {
+    const previous = this.runSnapshot
+    const next = nextRunSnapshot(previous, event)
+    const fromState = runPhaseOf(previous)
+    const toState = runPhaseOf(next)
+    if (fromState === toState) return
+
+    if (event.type === "START") this.runContext = context ?? null
+    const occurredAt = this.now()
+    const transition: RunTransition = {
+      machineId: RUN_MACHINE_ID,
+      event: event.type,
+      fromState,
+      toState,
+      occurredAt: occurredAt.toISOString(),
+      stateDurationMs: Math.max(0, occurredAt.getTime() - this.runStateEnteredAt),
+      runId: this.runContext?.runId ?? null,
+      sessionId: this.runContext?.sessionId ?? null,
+    }
+
+    this.runSnapshot = next
+    this.runStateEnteredAt = occurredAt.getTime()
+    this.onRunTransition?.(transition)
+    if (toState === "idle") this.runContext = null
   }
 
   getStreamEnabled(): boolean {
