@@ -57,7 +57,7 @@ import type { AnswerModelProfileSnapshot } from "../types/answer"
 import type { AttachmentSearchOperations } from "../types/retrieval"
 import { knowledgeBaseEmbeddingProfile } from "../types/knowledge_base"
 import { createMastraChatEventAdapter } from "./chat_event_adapter"
-import { createAnswerRetrievalStack } from "./answer_retrieval_stack"
+import { createAnswerRetrievalStack, type AnswerRetrievalStackContext } from "./answer_retrieval_stack"
 import {
   createAnswerRouteStack,
   type AnswerMcpCapabilities,
@@ -80,6 +80,7 @@ export type SharedAnswerEventsSource = (
 ) => AsyncIterable<AnswerRunEvent>
 
 export interface SharedAnswerEntryOptions {
+  resolveJevCredentials?: AnswerRetrievalStackContext["resolveJevCredentials"]
   config: AppConfig
   answerRuntime: AnswerRuntime
   /**
@@ -292,6 +293,7 @@ export async function createSharedAnswerEntry(
   // channels and the per-assistant rerank-free variant — lives in the
   // retrieval stack. The entry keeps only what callers observe.
   const retrieval = createAnswerRetrievalStack({
+    resolveJevCredentials: options.resolveJevCredentials,
     config: cfg,
     db,
     elasticsearch,

@@ -248,9 +248,7 @@ async function main() {
     db: answerRuntime.processRuntime.db,
   })
 
-  const webOperations = createWebEvidenceOperations({
-    ...(cfg.tavilyApiKey ? { tavilyApiKey: cfg.tavilyApiKey } : {}),
-  })
+  const webOperations = createWebEvidenceOperations(cfg.tavilyApiKey ? { tavilyApiKey: cfg.tavilyApiKey } : {})
   // ONE read-only tool runtime for every entry: a private workspace must not
   // spawn another MCP capability child just because its model settings differ.
   const sharedRegistry = registerBuiltinTools(new ToolRegistry(), {
@@ -302,6 +300,7 @@ async function main() {
     config: cfg,
     answerRuntime,
     toolRuntime: sharedToolRuntime,
+    resolveJevCredentials: (tenantId) => workspaceProfiles.credentials(tenantId, "typesafe"),
     ...baseEntryOptions,
   })
   // Private workspaces run with their own credentials and vector index; the
@@ -355,6 +354,7 @@ async function main() {
       // Model settings saves write provider credentials here; detection and
       // probes read it immediately, the pipeline picks it up on next start.
       envFilePath: defaultEnvFilePath(),
+      workspaceProfiles,
     }
   )
   const worker = startWorker({

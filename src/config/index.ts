@@ -1,4 +1,23 @@
+export const SAG_DEFAULTS = {
+  sagCandidateK: 50,
+  sagSeedK: 10,
+  sagExpansionTermLimit: 20,
+  sagMaxHops: 1,
+  sagTopK: 10,
+  sagJevContextTokens: 32_000,
+  sagJevConcurrency: 4,
+  sagJevTimeoutMs: 30_000,
+}
+
 export interface AppConfig {
+  sagCandidateK?: number
+  sagSeedK?: number
+  sagExpansionTermLimit?: number
+  sagMaxHops?: number
+  sagTopK?: number
+  sagJevContextTokens?: number
+  sagJevConcurrency?: number
+  sagJevTimeoutMs?: number
   esNode: string
   esApiKey: string
   /** Physical chunk index; explicit isolated scope targets take precedence. */
@@ -197,7 +216,7 @@ export const DEFAULT_ES_CHUNK_INDEX = "kefu-rag-chunks"
 export function resolveChunkIndexName(indexName?: string, config?: Pick<AppConfig, "esChunkIndexName">): string {
   const name = indexName?.trim() || config?.esChunkIndexName?.trim() || DEFAULT_ES_CHUNK_INDEX
   if (name !== name.toLowerCase() || name === "." || name === ".." ||
-    /^[\-+_]/.test(name) || /[\\/*?"<>|\s,#:]/.test(name) || Buffer.byteLength(name, "utf8") > 255) {
+    /^[-+_]/.test(name) || /[\\/*?"<>|\s,#:]/.test(name) || Buffer.byteLength(name, "utf8") > 255) {
     throw new Error("ES_CHUNK_INDEX must be a valid single lowercase physical index name")
   }
   return name
@@ -242,6 +261,16 @@ function integerEnv(
   const value = Number(process.env[key])
   if (!Number.isInteger(value) || (kind === "positive" ? value <= 0 : value < 0)) {
     throw new Error(`${key} must be a ${kind} integer`)
+  }
+  return value
+}
+
+function boundedIntegerEnv(key: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[key]?.trim()
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${key} must be an integer between ${min} and ${max}`)
   }
   return value
 }
@@ -334,6 +363,14 @@ export function loadConfig(): AppConfig {
     openaiChatModel: process.env.OPENAI_CHAT_MODEL || "gpt-4o-mini",
     decisionProvider,
     decisionProviderMigration,
+    sagCandidateK: boundedIntegerEnv("SAG_CANDIDATE_K", SAG_DEFAULTS.sagCandidateK, 10, 100),
+    sagSeedK: boundedIntegerEnv("SAG_SEED_K", SAG_DEFAULTS.sagSeedK, 1, 20),
+    sagExpansionTermLimit: boundedIntegerEnv("SAG_EXPANSION_TERM_LIMIT", SAG_DEFAULTS.sagExpansionTermLimit, 1, 500),
+    sagMaxHops: boundedIntegerEnv("SAG_MAX_HOPS", SAG_DEFAULTS.sagMaxHops, 0, 2),
+    sagTopK: boundedIntegerEnv("SAG_TOP_K", SAG_DEFAULTS.sagTopK, 1, 100),
+    sagJevContextTokens: boundedIntegerEnv("SAG_JEV_CONTEXT_TOKENS", SAG_DEFAULTS.sagJevContextTokens, 4_096, 200_000),
+    sagJevConcurrency: boundedIntegerEnv("SAG_JEV_CONCURRENCY", SAG_DEFAULTS.sagJevConcurrency, 1, 20),
+    sagJevTimeoutMs: boundedIntegerEnv("SAG_JEV_TIMEOUT_MS", SAG_DEFAULTS.sagJevTimeoutMs, 1_000, 300_000),
     typesafeApiKey,
     typesafeBaseUrl,
     typesafeModel,

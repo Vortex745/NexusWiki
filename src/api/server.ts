@@ -14,6 +14,7 @@ import { createChatRouter, type AnswerEventsSource } from "./chat"
 import ingestRouter, { rawIngestRouter } from "./ingest"
 import { createHandoffRouter } from "./handoff"
 import { SqliteHandoffStore } from "../answer/handoff_store"
+import type { AccessContext } from "../access/context"
 import { SqliteSessionBinder } from "../access/session_binder"
 import { createAccessMiddleware } from "./access_middleware"
 import { DocumentRepo } from "../ingestion/tracking/doc_repo"
@@ -54,7 +55,7 @@ import { WikiAgent } from "../wiki/agent"
 import { createSyncDataSourcesRouter } from "./sync_data_sources"
 import { ActiveVersionRepository } from "../ingestion/tracking/active_version_repo"
 import { createModelProfilesRouter } from "./model_profiles"
-import { createLogsRouter } from "./logs"
+import { createClientLogsRouter, createLogsRouter } from "./logs"
 import { createDemoConfigRouter } from "./demo_config"
 import { createAssistantsRouter } from "./assistants"
 import { createConversationsRouter } from "./conversations"
@@ -232,7 +233,7 @@ export function createApp(options: {
   if (options.logger) {
     app.use(
       createHttpLogLifecycle(options.logger, {
-        ...(options.httpLog ?? {}),
+        ...options.httpLog,
         ...(options.tracing ? { tracing: options.tracing } : {}),
       }),
     )
@@ -296,6 +297,9 @@ export function createApp(options: {
     // this gate an unauthenticated request would reach the handlers and fall
     // back to the deterministic single-tenant context.
     app.use("/api/documents", options.accessMiddleware)
+    // Client lifecycle reports are per-user chat observations, not operator
+    // log-file access: they use the same identity gate as chat.
+    app.use("/api/client-logs", options.accessMiddleware)
   }
   app.use(
     "/api",
@@ -322,6 +326,7 @@ export function createApp(options: {
       options.workspaceProfiles
         ? (ctx) => options.workspaceProfiles!.chatConfigured(ctx.tenantId)
         : undefined,
+      (ctx) => options.workspaceProfiles?.jevConfigured(ctx.tenantId) ?? false,
       // 2026-10-31: fold an over-budget session into long-term memory after
       // the answer settles. Absent in bare mounts — no trigger, no call.
       options.contextCompaction
@@ -476,12 +481,17 @@ export function createApp(options: {
     app.use("/api/memories", options.managementAccessMiddleware)
   }
   app.use("/api", createLogsRouter())
+  app.use(
+    "/api",
+    createClientLogsRouter(options.logger ? { logger: options.logger } : {}),
+  )
   // Ticket 01: identity session + local sign-in/registration. /api/auth/* is
   // deliberately outside the identity middleware — you cannot be required to
   // authenticate in order to authenticate.
   app.use(
     "/api",
     createSessionRouter({
+      ...(options.workspaceProfiles ? { jevConfigured: (ctx: AccessContext) => options.workspaceProfiles?.jevConfigured(ctx.tenantId) ?? false } : {}),
       ...(options.demoAuth ? { demoAuth: options.demoAuth } : {}),
       ...(options.betterAuthJwks ? { betterAuthJwks: options.betterAuthJwks } : {}),
       ...(options.workspaceProfiles
@@ -700,6 +710,7 @@ export async function startServer(
      * The writable `.env` for the model settings workspace; omitted in tests.
      */
     envFilePath?: string
+    workspaceProfiles?: WorkspaceModelProfileStore
     /**
      * Long-term memory (2026-10-30): the account profile store and the
      * session summarizer, built by the composition root from the SAME
@@ -759,9 +770,7 @@ export async function startServer(
   // Ticket 08 (KB-04): ONE production knowledge-base service shared by the
   // retrieval-scope resolver and the workspace routes, so a base an admin just
   // archived is refused by the very next chat selection.
-  const workspaceProfiles = new WorkspaceModelProfileStore(processRuntime.db, config, {
-    ...(options.envFilePath ? { envPath: options.envFilePath } : {}),
-  })
+  const workspaceProfiles = options.workspaceProfiles ?? new WorkspaceModelProfileStore(processRuntime.db, config, options.envFilePath ? { envPath: options.envFilePath } : {})
   // Long-term memory (2026-10-30): the profile store and the summarizer share
   // the one history store the routes read. The summarizer resolves the same
   // chat model a run would use, so a private account never spends the

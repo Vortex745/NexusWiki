@@ -4,6 +4,11 @@
 !/.gitignore
 !/.gitattributes
 !/.dockerignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 !/.env.example
 !/AGENTS.md
 !/README.md
@@ -11,6 +16,7 @@
 !/package-lock.json
 !/tsconfig.json
 !/tsconfig.web.json
+!/.oxlintrc.json
 !/vite.config.mts
 !/drizzle.config.ts
 !/drizzle/

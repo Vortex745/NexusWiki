@@ -1,7 +1,4 @@
-import {
-  projectAnswerProcess,
-  type AnswerProcessInput,
-} from "@core/answer_process"
+import { projectAnswerProcess, type AnswerProcessInput } from "@core/answer_process"
 import { useState } from "react"
 import { CircleCheck, CircleX, Minus } from "../ui/icons"
 import {

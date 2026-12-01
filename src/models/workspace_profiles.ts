@@ -148,6 +148,11 @@ export class WorkspaceModelProfileStore {
     )
   }
 
+  jevConfigured(tenantId: string): boolean {
+    const { apiKey, baseUrl, model } = this.credentials(tenantId, "typesafe")
+    return Boolean(apiKey && baseUrl && model)
+  }
+
   /**
    * The embedding profile of this workspace. Demo/single tenants keep the
    * server profile; an unconfigured workspace cannot own a knowledge base.
@@ -327,7 +332,7 @@ export class WorkspaceModelProfileStore {
         model,
         apiKey,
         dimensions,
-        previous?.enabled ?? 1,
+        previous?.enabled ?? (profileId === "typesafe" ? 0 : 1),
         now
       )
     return this.configView(tenantId, profileId)

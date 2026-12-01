@@ -58,6 +58,11 @@ export function answerProcessEventLabel(event: TraceEvent): string {
     return running ? "正在理解问题" : "已分析问题"
   }
   if (event.stage === "retrieval") {
+    if (data.retrievalMode === "sag") {
+      if (running) return "正在使用 SAG 检索相关资料"
+      if (knownCount(data.resultCount)) return `SAG 已找到 ${data.resultCount} 条资料`
+      if (event.status === "completed") return "SAG 检索已完成"
+    }
     if (running) return data.correction ? "正在补充查找资料" : "正在查找相关资料"
     const prefix = data.correction ? "补充查找资料" : "查找资料"
     return knownCount(data.resultCount) ? `已找到 ${data.resultCount} 条资料` : `已${prefix}`

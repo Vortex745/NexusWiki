@@ -3,13 +3,18 @@ import { ConversationImpl, LocalStorageConversationStorage } from "@core/convers
 import type { ReasoningEffort } from "../../../src/types/answer"
 
 import {
+  ChatRequestError,
   fetchReasoningCapability,
   fetchRunHistory,
+  reportRunTransition,
   streamChat,
   summarizeMemorySession,
+  type RetrievalMode,
 } from "../lib/api"
 import { knowledgeStore } from "../runtime/knowledgeStore"
 import { assistantStore } from "../runtime/assistantStore"
+
+type Replacement = { anchorId: string; editedText?: string }
 
 export type ReasoningStatus = "unknown" | "loading" | "ready" | "unavailable"
 
@@ -45,6 +50,7 @@ export interface ConversationSnapshot {
   online: boolean
   /** The page-level reasoning-effort selection (shared by every composer). */
   reasoning: ReasoningSnapshot
+  retrievalMode: RetrievalMode
 }
 
 function createRunId(): string {
@@ -79,8 +85,11 @@ export class ConversationStore {
   private reasoningStatus: ReasoningStatus = "unknown"
   private reasoningLevels: readonly ReasoningEffort[] = []
   private reasoningEffort: ReasoningEffort | null = null
+  private retrievalMode: RetrievalMode = "default"
   /** Fires once per new prompt (after the composer has read staged attachments). */
   onSendStart?: () => void
+  onJevNotConfigured?: () => void
+  onRequestRefused?: (message: string) => void
 
   constructor(conversation: Conversation) {
     this.conversation = conversation
@@ -140,10 +149,7 @@ export class ConversationStore {
 
     this.conversation.addUserMessage(thread.id, { content: displayText, prompt })
     this.onSendStart?.()
-    const assistant = this.conversation.startAssistantRun(thread.id, { runId: createRunId() })
-    this.runningMessage = assistant
-    this.invalidate()
-    await this.executeRun(thread, assistant, prompt)
+    await this.executeRun(thread, prompt)
   }
 
   /** Regenerates the answer that follows `parentId` (the preceding user turn). */
@@ -160,14 +166,7 @@ export class ConversationStore {
     const prompt = anchor.prompt || anchor.content
     if (!prompt.trim()) return
 
-    // Ticket 21 (CONV-01B): name the branch being replaced BEFORE the local
-    // truncation removes it, so the server drops the same branch.
-    const replacedRunId = this.replacedRunId(thread, anchor.id)
-    this.conversation.truncateMessages(thread.id, anchor.id, false)
-    const assistant = this.conversation.startAssistantRun(thread.id, { runId: createRunId() })
-    this.runningMessage = assistant
-    this.invalidate()
-    await this.executeRun(thread, assistant, prompt, replacedRunId)
+    await this.executeRun(thread, prompt, { anchorId: anchor.id })
   }
 
   async editMessage(userMessageId: string, displayText: string, prompt: string): Promise<void> {
@@ -176,13 +175,7 @@ export class ConversationStore {
     if (!thread) return
     if (!thread.messages.some((message) => message.id === userMessageId)) return
 
-    const replacedRunId = this.replacedRunId(thread, userMessageId)
-    this.conversation.truncateMessages(thread.id, userMessageId, true)
-    this.conversation.addUserMessage(thread.id, { content: displayText, prompt })
-    const assistant = this.conversation.startAssistantRun(thread.id, { runId: createRunId() })
-    this.runningMessage = assistant
-    this.invalidate()
-    await this.executeRun(thread, assistant, prompt, replacedRunId)
+    await this.executeRun(thread, prompt, { anchorId: userMessageId, editedText: displayText })
   }
 
   /**
@@ -199,6 +192,7 @@ export class ConversationStore {
   }
 
   cancel(): void {
+    this.conversation.requestCancelRun()
     this.abortController?.abort()
   }
 
@@ -247,54 +241,104 @@ export class ConversationStore {
     return this.reasoningEffort ?? undefined
   }
 
+  setRetrievalMode(mode: RetrievalMode): void {
+    if (this.conversation.isRunning() || this.retrievalMode === mode) return
+    this.retrievalMode = mode
+    this.invalidate()
+  }
+
+  resetRetrievalMode(): void {
+    if (this.retrievalMode === "default") return
+    this.retrievalMode = "default"
+    this.invalidate()
+  }
+
   private async executeRun(
     thread: Thread,
-    assistant: Message,
     prompt: string,
-    truncateFromRunId?: string,
+    replacement?: Replacement,
   ): Promise<void> {
     // Freeze BEFORE the first await: a capability load that lands mid-run, or
     // a selection made while this request is in flight, can never rewrite it.
     const reasoningEffort = this.currentReasoningEffort()
+    const retrievalMode = this.retrievalMode
+    const { selectedIds: knowledgeBaseIds } = knowledgeStore.getSnapshot()
+    const { selectedId: assistantId } = assistantStore.getSnapshot()
+    const truncateFromRunId = replacement && this.replacedRunId(thread, replacement.anchorId)
+    const deferReplacement = replacement !== undefined && retrievalMode === "sag"
+    const runId = createRunId()
     const controller = new AbortController()
+    let opened = false
+    let assistant: Message | undefined
+    const projectRun = () => {
+      if (assistant || !this.conversation.listThreads().some((item) => item.id === thread.id)) return
+      if (replacement) {
+        const { anchorId, editedText } = replacement
+        this.conversation.truncateMessages(thread.id, anchorId, editedText !== undefined)
+        if (editedText !== undefined) {
+          this.conversation.addUserMessage(thread.id, { content: editedText, prompt })
+        }
+      }
+      assistant = this.conversation.startAssistantRun(thread.id, { runId })
+      this.runningMessage = assistant
+    }
+
     this.abortController = controller
-    this.conversation.startRun()
+    this.conversation.startRun({ runId, sessionId: thread.id })
+    if (!deferReplacement) projectRun()
     this.invalidate()
 
     try {
       await streamChat(
         {
           message: prompt,
-          runId: assistant.runId ?? "",
+          runId,
           sessionId: thread.id,
           // Ticket 08 (KB-04): a selection narrows the chat's knowledge scope;
           // empty = the server's default base. The server validates every id.
-          ...(knowledgeStore.getSnapshot().selectedIds.length > 0
-            ? { knowledgeBaseIds: knowledgeStore.getSnapshot().selectedIds }
-            : {}),
+          ...(knowledgeBaseIds.length > 0 ? { knowledgeBaseIds } : {}),
           // Ticket 19 (AST-01B): the selected assistant, if any — the server
           // resolves prompt/scope/tool/rerank from its stored version.
-          ...(assistantStore.getSnapshot().selectedId
-            ? { assistantId: assistantStore.getSnapshot().selectedId as string }
-            : {}),
+          ...(assistantId ? { assistantId } : {}),
           // Ticket 21 (CONV-01B): edit and regenerate name the replaced branch.
           ...(truncateFromRunId ? { truncateFromRunId } : {}),
           // The frozen page selection for THIS run (omitted = never asked).
           ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(retrievalMode === "sag" ? { retrievalMode } : {}),
         },
         (data) => {
+          if (!assistant) return
           // Merge policy belongs to Conversation; this store only re-renders.
           this.conversation.processSseEvent(assistant, data)
           this.invalidate(assistant)
         },
         controller.signal,
+        deferReplacement ? () => {
+          opened = true
+          projectRun()
+          this.invalidate()
+        } : undefined,
       )
       // Stream finished cleanly; Conversation decides the terminal status.
-      this.conversation.finalizeStreamRun(assistant)
+      if (assistant) this.conversation.finalizeStreamRun(assistant)
       this.online = true
     } catch (error) {
+      const jevNotConfigured = error instanceof ChatRequestError && error.code === "jev_not_configured"
+      const refusedBeforeOpen = deferReplacement && !opened &&
+        error instanceof ChatRequestError && error.status >= 400 && error.status < 500
+      // Other failures can occur after the server has already replaced the branch.
+      if (deferReplacement && !refusedBeforeOpen) projectRun()
       if (error instanceof DOMException && error.name === "AbortError") {
-        this.conversation.finalizeAbortedRun(assistant)
+        if (assistant) this.conversation.finalizeAbortedRun(assistant)
+      } else if (jevNotConfigured) {
+        if (assistant) this.conversation.finalizeConnectionError(assistant, error.message)
+        this.online = true
+        this.resetRetrievalMode()
+        this.onJevNotConfigured?.()
+      } else if (refusedBeforeOpen) {
+        this.online = true
+        this.onRequestRefused?.(error.message)
+        void knowledgeStore.refresh()
       } else {
         // An HTTP refusal (409 unknown/archived knowledge base, missing chat
         // model) carries the server's reason; a transport failure does not.
@@ -302,7 +346,7 @@ export class ConversationStore {
           error instanceof Error && !/failed to fetch|networkerror|load failed/i.test(error.message)
             ? error.message
             : undefined
-        this.conversation.finalizeConnectionError(assistant, detail)
+        if (assistant) this.conversation.finalizeConnectionError(assistant, detail)
         this.online = false
         // Ticket 08 (KB-04): a refused knowledge selection (archived/unknown
         // base) leaves the persisted selection stale — the archived base no
@@ -312,12 +356,14 @@ export class ConversationStore {
       }
       this.invalidate(assistant)
     } finally {
-      this.conversation.completeRun()
       this.abortController = null
-      if (assistant.status === "running") this.conversation.finalizeRun(assistant, "complete")
-      thread.updatedAt = new Date().toISOString()
-      this.conversation.save()
+      if (assistant) {
+        if (assistant.status === "running") this.conversation.finalizeRun(assistant, "complete")
+        thread.updatedAt = new Date().toISOString()
+        this.conversation.save()
+      }
       this.runningMessage = null
+      this.conversation.completeRun()
       this.invalidate(assistant)
     }
   }
@@ -405,6 +451,7 @@ export class ConversationStore {
       runningMessageId: this.runningMessage?.id ?? null,
       sidebarCollapsed: this.conversation.getSidebarCollapsed(),
       online: this.online,
+      retrievalMode: this.retrievalMode,
       reasoning: {
         status: this.reasoningStatus,
         levels: this.reasoningLevels,
@@ -434,6 +481,9 @@ export class ConversationStore {
 
 export function createConversationStore(): ConversationStore {
   return new ConversationStore(
-    new ConversationImpl({ storage: new LocalStorageConversationStorage() }),
+    new ConversationImpl({
+      storage: new LocalStorageConversationStorage(),
+      onRunTransition: reportRunTransition,
+    }),
   )
 }

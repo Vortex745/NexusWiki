@@ -11,6 +11,13 @@ import type { ReadStreamResponse__Output } from "./docreader_types/docreader/Rea
 import type { SourceBlock__Output } from "./docreader_types/docreader/SourceBlock"
 import { normalizeDocReaderEnvelope, parseDocReaderEnvelope } from "./docreader_pdf_normalize"
 import {
+  initialDocReaderFrameSnapshot,
+  isDocReaderMetadataExpected,
+  isDocReaderStreamIncomplete,
+  isDocReaderStreamInvalid,
+  nextDocReaderFrameSnapshot,
+} from "./docreader_frame_machine"
+import {
   DOCREADER_ADAPTER_VERSION,
   DOCREADER_PROTOCOL,
   DOCREADER_UPSTREAM_SHA,
@@ -140,14 +147,9 @@ export class DocReaderPdfParser {
           maxMessageBytes: this.options.maxMessageBytes,
         })
     const warnings = new Set<string>()
-    type StreamState =
-      | { phase: "awaiting_metadata" }
-      | {
-          phase: "receiving_images" | "awaiting_end"
-          meta: NonNullable<ReadStreamResponse__Output["meta"]>
-          images: DocReaderImageSummary[]
-        }
-    let streamState: StreamState = { phase: "awaiting_metadata" }
+    let meta: NonNullable<ReadStreamResponse__Output["meta"]> | null = null
+    const images: DocReaderImageSummary[] = []
+    let frames = initialDocReaderFrameSnapshot()
 
     try {
       const request: DocReaderReadRequest = {
@@ -165,14 +167,14 @@ export class DocReaderPdfParser {
         timeoutMs: Math.max(1, deadlineAt - Date.now()),
       })) {
         if (frame.meta) {
-          if (streamState.phase !== "awaiting_metadata") {
+          if (!isDocReaderMetadataExpected(frames)) {
             throw new DocReaderError(
               "DocReader sent more than one metadata frame",
               "permanent_input",
               "docreader_invalid_stream"
             )
           }
-          const meta = frame.meta
+          meta = frame.meta
           if (meta.error) {
             throw new DocReaderError(
               "DocReader reported a parse failure",
@@ -194,32 +196,24 @@ export class DocReaderPdfParser {
               "docreader_invalid_stream"
             )
           }
-          streamState = {
-            phase: meta.image_count === 0 ? "awaiting_end" : "receiving_images",
-            meta,
-            images: [],
-          }
+          frames = nextDocReaderFrameSnapshot(frames, {
+            type: "META",
+            imageCount: meta.image_count,
+          })
           continue
         }
         if (frame.image) {
-          if (streamState.phase === "awaiting_metadata") {
+          frames = nextDocReaderFrameSnapshot(frames, { type: "IMAGE" })
+          if (isDocReaderStreamInvalid(frames)) {
             throw new DocReaderError(
-              "DocReader sent an image before metadata",
+              meta
+                ? "DocReader sent more images than it declared"
+                : "DocReader sent an image before metadata",
               "permanent_input",
               "docreader_invalid_stream"
             )
           }
-          if (streamState.phase === "awaiting_end") {
-            throw new DocReaderError(
-              "DocReader sent more images than declared",
-              "permanent_input",
-              "docreader_invalid_stream"
-            )
-          }
-          streamState.images.push(await this.consumeImage(frame.image, input, deadlineAt, warnings))
-          if (streamState.images.length === streamState.meta.image_count) {
-            streamState = { ...streamState, phase: "awaiting_end" }
-          }
+          images.push(await this.consumeImage(frame.image, input, deadlineAt, warnings))
           continue
         }
         throw new DocReaderError(
@@ -229,22 +223,22 @@ export class DocReaderPdfParser {
         )
       }
 
-      if (streamState.phase === "awaiting_metadata") {
+      if (!meta) {
         throw new DocReaderError(
           "DocReader stream ended without metadata",
           "permanent_input",
           "docreader_invalid_stream"
         )
       }
-      if (streamState.phase === "receiving_images") {
+      frames = nextDocReaderFrameSnapshot(frames, { type: "END" })
+      if (isDocReaderStreamIncomplete(frames)) {
         throw new DocReaderError(
-          `DocReader stream ended before all declared images arrived (${streamState.images.length}/${streamState.meta.image_count})`,
+          `DocReader stream ended before all declared images arrived (${images.length}/${meta.image_count})`,
           "permanent_input",
           "docreader_image_missing"
         )
       }
 
-      const { meta, images } = streamState
       const sourceBlocks = parseSourceBlocks(meta.source_blocks)
       for (const warning of sourceBlocks.warnings) warnings.add(warning)
 

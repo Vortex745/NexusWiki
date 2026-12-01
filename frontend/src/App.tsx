@@ -14,6 +14,7 @@ import {
 import { ImportDialog } from "./components/panels/ImportDialog"
 import { KnowledgeDialog } from "./components/panels/KnowledgeDialog"
 import { MemoryDialog } from "./components/panels/MemoryDialog"
+import { SagJevRequiredDialog } from "./components/panels/SagJevRequiredDialog"
 import { SettingsDialog } from "./components/panels/SettingsDialog"
 import type { Attachment } from "./components/thread/Thread"
 import { Toast, type ToastMessage } from "./components/Toast"
@@ -69,17 +70,19 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   )
 }
 
-/** Drop cached server reads when the signed-in identity changes. */
+/** Keep cached reads and the retrieval mode scoped to the signed-in identity. */
 function SessionQueryReset() {
   const queryClient = useQueryClient()
   const { state } = useSession()
   const identity = state.status === "signed-in" ? state.session.subjectId : state.status
+  const jevConfigured = state.status === "signed-in" && state.session.jevConfigured === true
   const previous = useRef(identity)
   useEffect(() => {
+    if (previous.current !== identity || !jevConfigured) conversationStore.resetRetrievalMode()
     if (previous.current === identity) return
     previous.current = identity
     queryClient.clear()
-  }, [identity, queryClient])
+  }, [identity, jevConfigured, queryClient])
   return null
 }
 
@@ -134,6 +137,8 @@ function toChipAttachment(attachment: SessionAttachmentPayload): Attachment {
 export function ChatWorkspace() {
   const { isDark, toggleTheme } = useTheme()
   const navigate = useNavigate()
+  const { state, refresh: refreshSession } = useSession()
+  const canAdmin = state.status === "signed-in" && state.session.scopes.includes("admin")
 
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [toast, setToast] = useState<ToastMessage | null>(null)
@@ -143,6 +148,7 @@ export function ChatWorkspace() {
   const [activeImportCount, setActiveImportCount] = useState(0)
   const [knowledgeOpen, setKnowledgeOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [sagWarningOpen, setSagWarningOpen] = useState(false)
   const [assistantsOpen, setAssistantsOpen] = useState(false)
   const [documentView, setDocumentView] = useState<{
     open: boolean
@@ -179,6 +185,7 @@ export function ChatWorkspace() {
   const openImport = useCallback(() => setImportOpen(true), [])
   const openKnowledge = useCallback(() => setKnowledgeOpen(true), [])
   const openSettings = useCallback(() => setSettingsOpen(true), [])
+  const openSagJevWarning = useCallback(() => setSagWarningOpen(true), [])
   const openAssistants = useCallback(() => setAssistantsOpen(true), [])
   const openAdmin = useCallback(() => void navigate({ to: "/admin" }), [navigate])
   const openDocument = useCallback(
@@ -194,6 +201,7 @@ export function ChatWorkspace() {
       openImport,
       openKnowledge,
       openSettings,
+      openSagJevWarning,
       openAssistants,
       openAdmin,
       openDocument,
@@ -206,12 +214,25 @@ export function ChatWorkspace() {
       openImport,
       openKnowledge,
       openSettings,
+      openSagJevWarning,
       openAssistants,
       openAdmin,
       openDocument,
       showToast,
     ],
   )
+
+  useEffect(() => {
+    conversationStore.onJevNotConfigured = () => {
+      openSagJevWarning()
+      void refreshSession()
+    }
+    conversationStore.onRequestRefused = (message) => showToast(message, "error")
+    return () => {
+      conversationStore.onJevNotConfigured = undefined
+      conversationStore.onRequestRefused = undefined
+    }
+  }, [openSagJevWarning, refreshSession, showToast])
 
   // Replay server-side trace history for runs persisted before this page load.
   useEffect(() => {
@@ -369,6 +390,15 @@ export function ChatWorkspace() {
           <KnowledgeDialog
             open={knowledgeOpen}
             onClose={() => setKnowledgeOpen(false)}
+          />
+          <SagJevRequiredDialog
+            open={sagWarningOpen}
+            onClose={() => setSagWarningOpen(false)}
+            canAdmin={canAdmin}
+            onOpenSettings={() => {
+              setSagWarningOpen(false)
+              openSettings()
+            }}
           />
           <SettingsDialog
             open={settingsOpen}

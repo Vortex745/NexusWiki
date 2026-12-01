@@ -61,6 +61,7 @@ export class WorkspaceAnswerEntries {
       this.options.profiles.list(tenantId).find((profile) => profile.id === "typesafe")?.enabled === true
     return {
       ...this.options.baseConfig,
+      esChunkIndexName: this.options.profiles.chunkIndexName(tenantId),
       openaiApiKey: chat.apiKey,
       openaiBaseUrl: chat.baseUrl,
       openaiChatModel: chat.model,
@@ -121,7 +122,7 @@ export class WorkspaceAnswerEntries {
       es: this.options.answerRuntime.processRuntime.elasticsearch,
       embeddingClient,
       embeddingModel: config.embeddingModel,
-      indexName: this.options.profiles.chunkIndexName(tenantId),
+      indexName: config.esChunkIndexName,
       pageIndexRepo: new PageIndexRepository(db),
       activeVersionRepo: new ActiveVersionRepository(db),
       ...(reranker ? { reranker } : {}),
@@ -135,6 +136,7 @@ export class WorkspaceAnswerEntries {
       ...(reranker ? { reranker } : {}),
       ...(this.options.toolRuntime ? { toolRuntime: this.options.toolRuntime } : {}),
       ...this.options.baseOptions,
+      resolveJevCredentials: () => this.options.profiles.credentials(tenantId, "typesafe"),
     }).catch((error: unknown) => {
       this.entries.delete(key)
       throw error
@@ -155,6 +157,7 @@ export class WorkspaceAnswerEntries {
       return this.options.sharedEntry.eventsSource(message, runOptions)
     }
     const tenantId = ctx.tenantId
+    // oxlint-disable-next-line typescript/no-this-alias -- the async generator below cannot be an arrow function, so it needs a captured this
     const self = this
     return (async function* () {
       const entry = await self.entryFor(tenantId)

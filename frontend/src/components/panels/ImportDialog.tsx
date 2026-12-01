@@ -42,12 +42,28 @@ import {
   matchExistingFileNames,
   retryDecision,
   sanitizeKnowledgeBaseName,
-  settleWavePrecheck,
   type ImportAdmissionKind,
   type ImportWaveParams,
   type PickedFile,
   type PickedFolder,
 } from "../../lib/importBatch"
+import {
+  importAdmissionPhaseOf,
+  initialImportAdmissionSnapshot,
+  isImportRowAwaitingDecision,
+  isImportRowClaimable,
+  nextImportAdmissionSnapshot,
+  type ImportAdmissionEvent,
+  type ImportAdmissionSnapshot,
+} from "../../lib/importAdmissionMachine"
+import {
+  cancelDecisionOf,
+  initialRowOperationSnapshot,
+  nextRowOperationSnapshot,
+  resumeDecisionOf,
+  type RowOperationEvent,
+  type RowOperationSnapshot,
+} from "../../lib/importRowOperationMachine"
 import { Alert } from "@/components/arc/alert/alert"
 import { useAppShell } from "../../runtime/AppShellContext"
 import { knowledgeStore, useKnowledgeBases } from "../../runtime/knowledgeStore"
@@ -123,11 +139,6 @@ interface ImportItem {
   errorDetected?: string | null
   /** Per-item folder header: folder waves map each file to a category. */
   folderName?: string
-  /** Pre-check hit: the row waits for 仍要导入/跳过 and is not auto-uploaded. */
-  precheckHit?: boolean
-  /** UT-24: false until this row's wave finished its pre-flight (admission +
-   * same-name pre-check) — un-settled rows are never claimable by workers. */
-  precheckSettled?: boolean
   progress?: Progress
   uploadProgress?: UploadProgress
   checkedAt?: string
@@ -337,13 +348,45 @@ export function ImportDialog({
   wavesRef.current = waves
   /** Rows a worker has claimed; claims happen synchronously so two workers
    * never pick up the same row. */
-  const claimedRef = useRef(new Set<string>())
+  const admissionsRef = useRef(new Map<string, ImportAdmissionSnapshot>())
+  const admissionOf = useCallback(
+    (id: string): ImportAdmissionSnapshot =>
+      admissionsRef.current.get(id) ?? initialImportAdmissionSnapshot(true),
+    [],
+  )
+  const dispatchAdmission = useCallback(
+    (id: string, event: ImportAdmissionEvent): ImportAdmissionSnapshot => {
+      const next = nextImportAdmissionSnapshot(admissionOf(id), event)
+      admissionsRef.current.set(id, next)
+      return next
+    },
+    [admissionOf],
+  )
+  const seedAdmissions = useCallback(
+    (items: ImportItem[], needsPrecheck: boolean): void => {
+      for (const item of items) {
+        admissionsRef.current.set(
+          item.id,
+          initialImportAdmissionSnapshot(needsPrecheck),
+        )
+      }
+    },
+    [],
+  )
   // UT-25: count of LIVE worker loops — the shared upload slot accounting.
   const liveWorkersRef = useRef(0)
-  // UT-27: rows with a resume command in flight — duplicate clicks are no-ops.
-  const resumingRef = useRef(new Set<string>())
-  // UT-28: rows with a cancellation request in flight — duplicate clicks are no-ops.
-  const cancellingRef = useRef(new Set<string>())
+  const rowOpsRef = useRef(new Map<string, RowOperationSnapshot>())
+  const rowOpOf = useCallback(
+    (id: string): RowOperationSnapshot =>
+      rowOpsRef.current.get(id) ?? initialRowOperationSnapshot(),
+    [],
+  )
+  const dispatchRowOp = useCallback(
+    (id: string, event: RowOperationEvent): void => {
+      rowOpsRef.current.set(id, nextRowOperationSnapshot(rowOpOf(id), event))
+    },
+    [rowOpOf],
+  )
   // UT-29: per-row operation generation. Every command (resume / cancel /
   // cancel-intent) bumps the row's epoch; async flows capture the epoch when
   // they start and DISCARD their result if it moved — a stale poll or a late
@@ -522,9 +565,10 @@ export function ImportDialog({
 
   const removeItem = useCallback(
     (id: string) => {
+      dispatchAdmission(id, { type: "EXIT" })
       mutateQueue((current) => current.filter((item) => item.id !== id))
     },
-    [mutateQueue],
+    [dispatchAdmission, mutateQueue],
   )
 
   const stopPollingIfDone = useCallback(() => {
@@ -592,11 +636,11 @@ export function ImportDialog({
         const lastProgressAt = changed ? now : (item.lastProgressAt ?? now)
         const stalled =
           now - lastProgressAt >= IMPORT_STALL_MS && !item.timeoutWarned
-        if (stalled)
-          showToast(`${item.fileName} 处理超时，请查看文档状态或稍后重试`)
         // UT-29: a newer operation (resume/cancel) owns the row now — this
         // stale poll response must not overwrite it.
         if (epochOf(item.id) !== gen) return
+        if (stalled)
+          showToast(`${item.fileName} 处理超时，请查看文档状态或稍后重试`)
         updateItem(item.id, {
           status: progress.status,
           progress,
@@ -611,6 +655,7 @@ export function ImportDialog({
           processingStartedAt,
         })
       } catch (err) {
+        if (epochOf(item.id) !== gen) return
         const timedOut =
           Date.now() - (item.lastProgressAt ?? Date.now()) >= IMPORT_STALL_MS &&
           !item.timeoutWarned
@@ -700,6 +745,7 @@ export function ImportDialog({
         // cancel the just-accepted task — a running task is never left
         // behind; if the server refuses, the row syncs to its truth.
         if (epochOf(item.id) !== gen) {
+          dispatchRowOp(item.id, { type: "UPLOAD_IDENTIFIED", docId: docId || null })
           if (!docId) {
             updateItem(item.id, {
               status: "failed",
@@ -713,8 +759,10 @@ export function ImportDialog({
             status: "pending",
             lastProgressAt: Date.now(),
           })
+          const cancelGen = epochOf(item.id)
           try {
             const result = await cancelIngest(docId)
+            if (epochOf(item.id) !== cancelGen) return
             // UT-29: polls that started while this cancel was in flight carry
             // the older generation — invalidate them before writing the
             // terminal state so the cancel is never clobbered.
@@ -726,9 +774,11 @@ export function ImportDialog({
                 lastProgressAt: Date.now(),
               })
             } else {
+              const syncGen = epochOf(item.id)
               const server = deriveIngestProgress(
                 await fetchIngestStatus(docId),
               )
+              if (epochOf(item.id) !== syncGen) return
               bumpEpoch(item.id)
               updateItem(item.id, {
                 status: server.status,
@@ -739,6 +789,7 @@ export function ImportDialog({
               })
             }
           } catch {
+            if (epochOf(item.id) !== cancelGen) return
             bumpEpoch(item.id)
             updateItem(item.id, {
               status: "failed",
@@ -746,6 +797,8 @@ export function ImportDialog({
               errorKind: "resume_refused",
               syncError: "取消结果未知",
             })
+          } finally {
+            dispatchRowOp(item.id, { type: "CANCEL_SETTLED" })
           }
           stopPollingIfDone()
           return
@@ -765,6 +818,7 @@ export function ImportDialog({
           // The transfer itself failed after a cancel intent: whether the
           // server received anything is unknowable from here — an honest
           // unknown, never a silent local cancel.
+          dispatchRowOp(item.id, { type: "UPLOAD_IDENTIFIED", docId: null })
           updateItem(item.id, {
             status: "failed",
             error: errorMessageOf(err),
@@ -800,15 +854,10 @@ export function ImportDialog({
             const item = queueRef.current.find(
               (candidate) =>
                 candidate.status === "queued" &&
-                // UT-24: an un-settled row's wave has not finished its
-                // pre-flight — a worker still running from an earlier wave must
-                // never claim it before admission/same-name confirmation lands.
-                candidate.precheckSettled !== false &&
-                !candidate.precheckHit &&
-                !claimedRef.current.has(candidate.id),
+                isImportRowClaimable(admissionOf(candidate.id)),
             )
             if (!item) break
-            claimedRef.current.add(item.id)
+            dispatchAdmission(item.id, { type: "CLAIM" })
             try {
               await uploadOne(item)
             } catch {
@@ -816,7 +865,7 @@ export function ImportDialog({
               // not kill the worker loop — the slot survives and the next
               // ready row proceeds.
             } finally {
-              claimedRef.current.delete(item.id)
+              dispatchAdmission(item.id, { type: "RELEASE" })
             }
           }
         } finally {
@@ -825,7 +874,7 @@ export function ImportDialog({
         }
       })()
     }
-  }, [uploadOne, startPolling, stopPollingIfDone])
+  }, [uploadOne, startPolling, stopPollingIfDone, admissionOf, dispatchAdmission])
 
   // ---------------------------------------------------------------------------
   // Wave builders
@@ -882,10 +931,7 @@ export function ImportDialog({
       // racing the new wave's rows before admission/confirmation completes.
       const folderName = precheckFolderName(wave.params)
       const needsPrecheck = folderName !== null
-      const items = buildRows(picked, wave.id).map((item) => ({
-        ...item,
-        precheckSettled: !needsPrecheck,
-      }))
+      const items = buildRows(picked, wave.id)
       if (skippedCount > 0) showToast(`已跳过 ${skippedCount} 个不支持的文件`)
       if (items.length > IMPORT_MAX_FILES_HINT) {
         showToast(
@@ -894,6 +940,7 @@ export function ImportDialog({
       }
       appendWave(wave)
       appendQueue(items)
+      seedAdmissions(items, needsPrecheck)
       completionNotifiedRef.current = false
 
       if (folderName !== null) {
@@ -909,14 +956,21 @@ export function ImportDialog({
             entries.map((entry) => entry.fileName ?? ""),
             items.map((item) => item.fileName),
           )
-          mutateQueue((current) => settleWavePrecheck(current, wave.id, hits))
+          for (const item of items) {
+            dispatchAdmission(
+              item.id,
+              hits.has(item.fileName)
+                ? { type: "PRECHECK_HIT" }
+                : { type: "PRECHECK_MISS" },
+            )
+          }
           if (hits.size > 0) {
             showToast(`${hits.size} 个文件在目标库中已存在，请在队列中确认`)
           }
         } catch {
-          mutateQueue((current) =>
-            settleWavePrecheck(current, wave.id, new Set()),
-          )
+          for (const item of items) {
+            dispatchAdmission(item.id, { type: "PRECHECK_FAILED" })
+          }
           showToast("同名预检查不可用，导入时将由服务端确认")
         }
       }
@@ -931,10 +985,11 @@ export function ImportDialog({
       tagsText,
       buildRows,
       appendQueue,
+      seedAdmissions,
+      dispatchAdmission,
       showToast,
       precheckFolderName,
       ensureWorkers,
-      mutateQueue,
     ],
   )
 
@@ -982,16 +1037,15 @@ export function ImportDialog({
       }
       const items = buildRows(folder.files, wave.id).map((item) => ({
         ...item,
-        // Folder waves run no per-file pre-check: rows are claimable at once.
-        precheckSettled: true,
         folderName: categoryForPath(item.filePath, folder.name),
       }))
       appendWave(wave)
       appendQueue(items)
+      seedAdmissions(items, false)
       completionNotifiedRef.current = false
       ensureWorkers()
     },
-    [bases, buildRows, appendQueue, showToast, ensureWorkers],
+    [bases, buildRows, appendQueue, seedAdmissions, showToast, ensureWorkers],
   )
 
   const handlePick = useCallback(
@@ -1024,27 +1078,34 @@ export function ImportDialog({
    * client-side abort can never be mistaken for a backend cancellation. */
   const cancelItem = useCallback(
     async (item: ImportItem) => {
-      if (cancellingRef.current.has(item.id)) return
+      const decision = cancelDecisionOf(rowOpOf(item.id), {
+        hasDocId: Boolean(item.docId),
+        uploading: item.status === "uploading",
+      })
+      if (decision === "blocked") return
+      dispatchAdmission(item.id, { type: "EXIT" })
       if (!item.docId) {
         // Local-only cancel: the server has never seen this row. An UPLOADING
         // row has a request in flight — its late response carries a possible
         // identity and is reconciled in uploadOne (UT-29); other rows without
         // a server identity cancel locally outright.
         bumpEpoch(item.id)
-        if (item.status !== "uploading") {
+        if (decision === "intent") {
+          dispatchRowOp(item.id, { type: "CANCEL_REQUESTED", hasDocId: false, uploading: true })
+          updateItem(item.id, { syncError: "取消已请求，等待上传结果确认" })
+        } else {
           updateItem(item.id, { status: "cancelled" })
           stopPollingIfDone()
-        } else {
-          updateItem(item.id, { syncError: "取消已请求，等待上传结果确认" })
         }
         return
       }
       // UT-29: the cancel owns the row from this moment — in-flight polls or
       // a late resume response cannot override the cancellation.
-      bumpEpoch(item.id)
-      cancellingRef.current.add(item.id)
+      const gen = bumpEpoch(item.id)
+      dispatchRowOp(item.id, { type: "CANCEL_REQUESTED", hasDocId: true, uploading: false })
       try {
         const result = await cancelIngest(item.docId)
+        if (epochOf(item.id) !== gen) return
         // UT-29: polls started while this cancel was in flight are stale now.
         bumpEpoch(item.id)
         if (result.changed) {
@@ -1061,10 +1122,12 @@ export function ImportDialog({
         } else {
           // The server refused — the task already settled elsewhere. Sync the
           // row to the server's terminal truth instead of claiming cancelled.
+          const syncGen = epochOf(item.id)
           try {
             const server = deriveIngestProgress(
               await fetchIngestStatus(item.docId),
             )
+            if (epochOf(item.id) !== syncGen) return
             updateItem(item.id, {
               status: server.status,
               progress: server,
@@ -1076,6 +1139,7 @@ export function ImportDialog({
               lastProgressAt: Date.now(),
             })
           } catch {
+            if (epochOf(item.id) !== syncGen) return
             updateItem(item.id, {
               error: `服务端拒绝取消（当前状态 ${result.status}）`,
               errorKind: "resume_refused",
@@ -1087,16 +1151,17 @@ export function ImportDialog({
         // Network failure / timeout: the outcome is UNKNOWN. Keep the row's
         // real state (processing) and let bounded status polling converge it
         // — never announce a cancellation the server has not confirmed.
+        if (epochOf(item.id) !== gen) return
         updateItem(item.id, {
           syncError: "取消结果未知，正在与服务端同步",
           lastProgressAt: Date.now(),
         })
         startPolling()
       } finally {
-        cancellingRef.current.delete(item.id)
+        dispatchRowOp(item.id, { type: "CANCEL_SETTLED" })
       }
     },
-    [updateItem, startPolling, stopPollingIfDone],
+    [updateItem, startPolling, stopPollingIfDone, dispatchAdmission],
   )
 
   /** A failed URL row re-submits its page: single-page fetches fail transiently
@@ -1150,6 +1215,7 @@ export function ImportDialog({
         void resubmitUrlItem(item)
         return
       }
+      dispatchAdmission(item.id, { type: "RESET" })
       updateItem(item.id, {
         status: "queued",
         folded: false,
@@ -1165,7 +1231,7 @@ export function ImportDialog({
       })
       ensureWorkers()
     },
-    [updateItem, ensureWorkers, resubmitUrlItem],
+    [updateItem, ensureWorkers, resubmitUrlItem, dispatchAdmission],
   )
 
   /** UT-27: resume a server-accepted row by requeueing its ORIGINAL task —
@@ -1176,13 +1242,14 @@ export function ImportDialog({
   const resumeItem = useCallback(
     (item: ImportItem) => {
       const docId = item.docId
-      if (!docId || resumingRef.current.has(item.id)) return
+      if (!docId || resumeDecisionOf(rowOpOf(item.id)) === "blocked") return
       // UT-29: the resume owns the row from this moment — in-flight polls
       // carry an older generation and their results are discarded.
-      bumpEpoch(item.id)
-      resumingRef.current.add(item.id)
+      const gen = bumpEpoch(item.id)
+      dispatchRowOp(item.id, { type: "RESUME_REQUESTED" })
       void resumeIngest(docId)
         .then((result) => {
+          if (epochOf(item.id) !== gen) return
           if (!result.changed) {
             updateItem(item.id, {
               error: `服务端拒绝恢复（当前状态 ${result.status}）`,
@@ -1205,13 +1272,14 @@ export function ImportDialog({
         .catch((err) => {
           // A refused or failed resume is NOT a success — the row keeps its
           // failed state and shows the server's explainable refusal.
+          if (epochOf(item.id) !== gen) return
           updateItem(item.id, {
             error: err instanceof Error ? err.message : String(err),
             errorKind: "resume_refused",
           })
         })
         .finally(() => {
-          resumingRef.current.delete(item.id)
+          dispatchRowOp(item.id, { type: "RESUME_SETTLED" })
         })
     },
     [updateItem, startPolling],
@@ -2066,7 +2134,7 @@ export function ImportDialog({
                                 >
                                   {item.fileName}
                                 </span>
-                                {item.precheckHit ? (
+                                {isImportRowAwaitingDecision(admissionOf(item.id)) ? (
                                   <span className="flex-none rounded-full bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning">
                                     已存在
                                   </span>
@@ -2134,16 +2202,14 @@ export function ImportDialog({
                               ) : null}
                             </div>
                             <div className="flex flex-none items-center gap-1">
-                              {item.precheckHit && item.status === "queued" ? (
+                              {isImportRowAwaitingDecision(admissionOf(item.id)) && item.status === "queued" ? (
                                 <>
                                   <UiButton
                                     variant="ghost"
                                     size="sm"
                                     type="button"
                                     onClick={() => {
-                                      updateItem(item.id, {
-                                        precheckHit: false,
-                                      })
+                                      dispatchAdmission(item.id, { type: "CONFIRM" })
                                       ensureWorkers()
                                     }}
                                     className="px-1.5 py-0.5"
@@ -2154,18 +2220,19 @@ export function ImportDialog({
                                     variant="ghost"
                                     size="sm"
                                     type="button"
-                                    onClick={() =>
+                                    onClick={() => {
+                                      dispatchAdmission(item.id, { type: "SKIP" })
                                       updateItem(item.id, {
                                         status: "cancelled",
                                       })
-                                    }
+                                    }}
                                     className="px-1.5 py-0.5"
                                   >
                                     跳过
                                   </UiButton>
                                 </>
                               ) : null}
-                              {item.status === "queued" && !item.precheckHit ? (
+                              {item.status === "queued" && !isImportRowAwaitingDecision(admissionOf(item.id)) ? (
                                 <UiButton
                                   variant="ghost"
                                   size="sm"

@@ -1,5 +1,11 @@
 import type { Chunk, Wikilink } from "./document"
 
+export type RetrievalMode = "default" | "sag"
+
+export function isRetrievalMode(value: unknown): value is RetrievalMode {
+  return value === "default" || value === "sag"
+}
+
 export interface Query {
   text: string
   subQueries?: string[]

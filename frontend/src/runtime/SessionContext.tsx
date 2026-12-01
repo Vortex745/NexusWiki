@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react"
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
 
 import {
   fetchAuthConfig,
@@ -38,21 +38,26 @@ const SessionContext = createContext<SessionApi | null>(null)
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<SessionState>({ status: "loading" })
+  const loadSeq = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current
     try {
       const session = await fetchSession()
+      if (seq !== loadSeq.current) return
       if (session) {
         setState({ status: "signed-in", session })
         return
       }
       const authConfig = await fetchAuthConfig()
+      if (seq !== loadSeq.current) return
       setState(
         authConfig.demoAuth
           ? { status: "anonymous", authConfig }
           : { status: "error", message: "服务器要求身份认证，但未启用本地登录" }
       )
     } catch (error) {
+      if (seq !== loadSeq.current) return
       setState({
         status: "error",
         message: error instanceof Error ? error.message : "身份读取失败",

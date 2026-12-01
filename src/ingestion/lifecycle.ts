@@ -46,6 +46,8 @@ export const INGESTION_STAGE_NAMES = [
 // and the PDF quality gate's per-page Clef requests alike.
 const RUNNING_ABORT_CONTROLLERS = new Map<string, AbortController>()
 
+const CLEANUP_DEFER_MS = 2_000
+
 export type IngestionStageName = (typeof INGESTION_STAGE_NAMES)[number]
 
 /** The single technical-completion policy marker for new imports (WD tickets). */
@@ -238,6 +240,8 @@ export interface IngestionExecutionResult {
   cancelled?: boolean
   /** Ticket 25: the run was superseded by a newer execution and wrote nothing. */
   stale?: boolean
+  /** Cleanup requeued without consuming its retry budget: an ingest is still in flight. */
+  deferred?: boolean
   error?: string
 }
 
@@ -299,7 +303,7 @@ function readFailureRecord(document: Document | null): IngestionFailureRecord | 
 }
 
 class TrackedStageExecution implements StageExecution {
-  private nextStage: IngestionStageName | "complete" = INGESTION_STAGE_NAMES[0]
+  private nextStageIndex = 0
 
   constructor(
     private spanRepo: SpanRepo,
@@ -310,10 +314,9 @@ class TrackedStageExecution implements StageExecution {
     // cannot persist stage results.
     private taskRepo: TaskRepo,
     private taskId: number,
-    private docRepo: DocumentRepo,
-    private sourceId: string,
     readonly executionId: string,
-    readonly signal: AbortSignal
+    readonly signal: AbortSignal,
+    private isSourceRetired: () => boolean
   ) {}
 
   async runStage<T>(
@@ -322,10 +325,10 @@ class TrackedStageExecution implements StageExecution {
     operation: () => Promise<T>,
     summarize: (result: T) => Record<string, unknown>
   ): Promise<T> {
-    const expectedStage = this.nextStage
+    const expectedStage = INGESTION_STAGE_NAMES[this.nextStageIndex]
     if (name !== expectedStage) {
       throw new Error(
-        expectedStage !== "complete"
+        expectedStage
           ? `Expected ingestion stage ${expectedStage}, received ${name}`
           : `Ingestion stage ${name} was already completed`
       )
@@ -336,7 +339,17 @@ class TrackedStageExecution implements StageExecution {
       throw new Error(`Unknown ingestion stage: ${name}`)
     }
 
-    this.assertRunnable()
+    // Ticket 25: fence before any span or downstream write — cancellation
+    // first (cooperative abort), then execution identity (stale run).
+    this.signal.throwIfAborted()
+    if (!this.taskRepo.owns(this.taskId, this.executionId)) {
+      throw new Error(
+        `Ingestion execution ${this.executionId} no longer owns task ${this.taskId}`
+      )
+    }
+    if (this.isSourceRetired()) {
+      throw new Error(`Ingestion source retired before stage ${name}`)
+    }
 
     const startedAt = this.now()
     if (!this.spanRepo.markRunning(spanId, input, startedAt.toISOString())) {
@@ -344,7 +357,6 @@ class TrackedStageExecution implements StageExecution {
     }
     try {
       const result = await operation()
-      this.assertRunnable()
       const finishedAt = this.now()
       if (
         !this.spanRepo.markDone(
@@ -356,7 +368,7 @@ class TrackedStageExecution implements StageExecution {
       ) {
         throw new Error(`Ingestion stage ${name} could not be completed`)
       }
-      this.nextStage = INGESTION_STAGE_NAMES[INGESTION_STAGE_NAMES.indexOf(name) + 1] ?? "complete"
+      this.nextStageIndex += 1
       return result
     } catch (error) {
       const finishedAt = this.now()
@@ -372,23 +384,10 @@ class TrackedStageExecution implements StageExecution {
   }
 
   assertComplete(): void {
-    this.assertRunnable()
-    if (this.nextStage !== "complete") {
+    if (this.nextStageIndex !== INGESTION_STAGE_NAMES.length) {
       throw new Error(
-        `Ingestion execution stopped before ${this.nextStage}`
+        `Ingestion execution stopped before ${INGESTION_STAGE_NAMES[this.nextStageIndex]}`
       )
-    }
-  }
-
-  assertRunnable(): void {
-    this.signal.throwIfAborted()
-    if (!this.taskRepo.owns(this.taskId, this.executionId)) {
-      throw new Error(
-        `Ingestion execution ${this.executionId} no longer owns task ${this.taskId}`
-      )
-    }
-    if (this.docRepo.getSourceLifecycleState(this.sourceId) === "retired") {
-      throw new Error("Ingestion source is retired")
     }
   }
 }
@@ -904,6 +903,12 @@ export class IngestionLifecycle {
       throw new Error(`Document not found: ${task.docId}`)
     }
 
+    if (this.docRepo.getSourceLifecycleState(document.sourceId) === "retired") {
+      this.cancelRetiredRun(task.id, task.docId, this.now().toISOString())
+      return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
+        cancelled: true, error: "source retired" }
+    }
+
     // LO-13: continue the submitter's trace when the task carries one. The
     // scope opens AFTER the claim, so every execution — including each retry,
     // which mints a new execution_id — owns its own span and no ended scope is
@@ -973,22 +978,26 @@ export class IngestionLifecycle {
         this.now,
         this.taskRepo,
         task.id,
-        this.docRepo,
-        document.sourceId,
         task.executionId ?? "unowned",
-        abortController.signal
+        abortController.signal,
+        () => this.docRepo.getSourceLifecycleState(document.sourceId) === "retired"
       )
-      execution.assertRunnable()
       // The stage runner's provider calls must land in the task scope.
       const runStages = () => this.stageRunner.run(document, execution)
       const summary = taskScope ? await taskScope.runInContext(runStages) : await runStages()
+      execution.assertComplete()
+      let retiredAtCommit = false
       this.db.transaction(() => {
-        execution.assertComplete()
         const finishedAt = this.now()
+        if (this.docRepo.getSourceLifecycleState(document.sourceId) === "retired") {
+          this.cancelRetiredRun(task.id, task.docId, finishedAt.toISOString())
+          retiredAtCommit = true
+          return
+        }
         if (
           !this.spanRepo.markDone(
             rootSpanId,
-            { stages: [...INGESTION_STAGE_NAMES], ...(summary ?? {}) },
+            { stages: [...INGESTION_STAGE_NAMES], ...summary },
             finishedAt.toISOString(),
             finishedAt.getTime() - rootStartedAt.getTime()
           )
@@ -1000,7 +1009,9 @@ export class IngestionLifecycle {
         }
         this.docRepo.updateStatus(task.docId, "completed")
         recordPolicyCompletion(this.docRepo, task.docId, finishedAt)
-        // Version order keeps an older candidate from displacing a newer one.
+        // A technically complete candidate activates directly. Version order
+        // remains the only protection: an older candidate cannot displace a
+        // newer active version.
         this.docRepo.activate(task.docId)
         this.docRepo.clearActivationBlock(task.docId)
         if (this.docRepo.getActive(document.sourceId)?.id === document.id) {
@@ -1013,6 +1024,11 @@ export class IngestionLifecycle {
           }
         }
       })()
+      if (retiredAtCommit) {
+        taskOutcome = "cancelled"
+        return { taskId: task.id, docId: task.docId, rootSpanId, success: false,
+          cancelled: true, error: "source retired" }
+      }
       taskOutcome = "ok"
       return { taskId: task.id, docId: task.docId, rootSpanId, success: true }
     } catch (error) {
@@ -1033,16 +1049,18 @@ export class IngestionLifecycle {
           error: "superseded by a newer execution",
         }
       }
+      if (this.docRepo.getSourceLifecycleState(document.sourceId) === "retired") {
+        this.cancelRetiredRun(task.id, task.docId, this.now().toISOString())
+        taskOutcome = "cancelled"
+        return { taskId: task.id, docId: task.docId, rootSpanId, success: false,
+          cancelled: true, error: "source retired" }
+      }
       // Ticket UT-07/UT-08: classify before deciding whether the failure may
       // retry. Capability-missing and permanent-input errors terminate
       // immediately; only evidence-backed transient errors enter the bounded
       // 2s/4s/8s budget; cancellation keeps its own semantics.
-      const retired = this.docRepo.getSourceLifecycleState(document.sourceId) === "retired"
-      const classification = retired
-        ? { category: "cancelled" as const, reasonCode: "source_retired", retryable: false }
-        : classifyIngestionError(error)
-      const message = retired ? "Ingestion source is retired"
-        : error instanceof Error ? error.message : String(error)
+      const classification = classifyIngestionError(error)
+      const message = error instanceof Error ? error.message : String(error)
       const errorStack = error instanceof Error ? error.stack ?? null : null
       const finishedAt = this.now()
       const retryDelay = classification.retryable ? RETRY_DELAYS_MS[task.failCount] : undefined
@@ -1145,6 +1163,15 @@ export class IngestionLifecycle {
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
         error: `Unsafe or unsupported cleanup operation: ${task.op}` }
     }
+    if (this.ingestInFlight(task.docId)) {
+      const nextAttemptAt = new Date(this.now().getTime() + CLEANUP_DEFER_MS).toISOString()
+      if (!this.taskRepo.defer(task.id, nextAttemptAt, task.executionId)) {
+        return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
+          stale: true, error: "superseded by a newer execution" }
+      }
+      return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
+        deferred: true, error: "ingest in flight" }
+    }
     try {
       await this.cleanup.run(task.op, document)
       if (!this.taskRepo.finalize(task.id, "completed", task.executionId)) {
@@ -1166,5 +1193,17 @@ export class IngestionLifecycle {
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
         error: message }
     }
+  }
+
+  private ingestInFlight(docId: string): boolean {
+    return RUNNING_ABORT_CONTROLLERS.has(docId) || this.taskRepo.hasActiveIngest(docId)
+  }
+
+  private cancelRetiredRun(taskId: number, docId: string, at: string): void {
+    this.db.transaction(() => {
+      this.taskRepo.cancel(taskId)
+      this.docRepo.updateStatus(docId, "cancelled")
+      this.spanRepo.cancelOpen(docId, at)
+    })()
   }
 }

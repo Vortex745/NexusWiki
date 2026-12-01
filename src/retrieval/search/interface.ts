@@ -92,7 +92,7 @@ export interface GraphBudget {
 export interface RetrievalOrdering {
   /** "dedicated_rerank" → the configured web reranker scored this ordering;
    *  "fused" → the RRF-fused order was published unchanged. */
-  source: "dedicated_rerank" | "fused"
+  source: "dedicated_rerank" | "fused" | "sag_jev"
   /** Why the fused order was published. Absent for dedicated_rerank. */
   reason?: "not_configured" | "below_threshold" | "unavailable"
 }
@@ -171,6 +171,7 @@ export interface RetrievalDebugTrace {
 }
 
 export interface SearchOutcome {
+  sagHops?: number
   status: "ok" | "degraded" | "insufficient"
   results: RetrievalResult[]
   unavailableChannels: RetrievalChannel[]
