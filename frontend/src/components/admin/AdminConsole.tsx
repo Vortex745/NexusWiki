@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useCallback } from "react"
 import { useNavigate, useSearch } from "@tanstack/react-router"
 
 import { Button as UiButton } from "../ui/Button"
@@ -23,7 +23,6 @@ import { UserOverview } from "./UserOverview"
  * console calls is rejected server-side for anyone else.
  */
 export function AdminConsole() {
-  const closeRef = useRef<HTMLButtonElement>(null)
   const session = useSignedInSession()
   const { signOut } = useSession()
   const navigate = useNavigate()
@@ -31,8 +30,8 @@ export function AdminConsole() {
 
   // Fullscreen takeover: put focus on the way out, so keyboard users are not
   // dropped into a hidden focus order behind the overlay.
-  useEffect(() => {
-    closeRef.current?.focus()
+  const focusCloseOnMount = useCallback((node: HTMLButtonElement | null) => {
+    node?.focus()
   }, [])
 
   const updateSearch = (next: Partial<AdminSearch>) => {
@@ -65,7 +64,7 @@ export function AdminConsole() {
             />
           ) : null}
           <UiButton
-            ref={closeRef}
+            ref={focusCloseOnMount}
             variant="outline"
             size="sm"
             type="button"

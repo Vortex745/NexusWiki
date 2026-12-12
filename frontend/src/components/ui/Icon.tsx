@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ComponentProps } from "react"
+import { useCallback, useRef, type ComponentProps } from "react"
 import type { LucideIcon } from "lucide-react"
 
 import { cn } from "../../lib/cn"
@@ -57,67 +57,71 @@ export function SwapIcon({ from: From, to: To, at, className, ...props }: SwapIc
   const motion = useRef({ p: at ? 1 : 0, v: 0 })
   const settled = useRef(true)
 
-  useEffect(() => {
-    const fromNode = fromEl.current
-    const toNode = toEl.current
-    if (!fromNode || !toNode) return
+  const syncSpring = useCallback(
+    (svg: SVGSVGElement | null) => {
+      if (!svg) return
+      const fromNode = fromEl.current
+      const toNode = toEl.current
+      if (!fromNode || !toNode) return
 
-    const { k, c } = SPRING
-    const state = motion.current
-    const target = at ? 1 : 0
+      const { k, c } = SPRING
+      const state = motion.current
+      const target = at ? 1 : 0
 
-    const paint = () => {
-      const t = Math.max(0, Math.min(1, state.p))
-      // The incoming glyph rides the raw spring so the overshoot reads as a
-      // pop; the outgoing one only ever moves inward, so it cannot go negative.
-      const inScale = 0.86 + 0.14 * state.p
-      const outScale = 1 - 0.14 * t
-      const around = (s: number) =>
-        `translate(12 12) scale(${s}) translate(-12 -12)`
-      toNode.setAttribute("opacity", String(t))
-      toNode.setAttribute("transform", around(inScale))
-      fromNode.setAttribute("opacity", String(1 - t))
-      fromNode.setAttribute("transform", around(outScale))
-    }
-
-    if (settled.current || window.matchMedia(REDUCED_MOTION).matches) {
-      // First commit has nothing to leave; a reduced-motion reader gets the
-      // instant swap without the spring.
-      settled.current = false
-      state.p = target
-      state.v = 0
-      paint()
-      return
-    }
-
-    let frame = 0
-    let last = performance.now()
-    const step = (now: number) => {
-      const dt = Math.min(0.25, (now - last) / 1000)
-      last = now
-      // Same substep clamp as the previous morphicons-driven integrator.
-      const substeps = Math.max(1, Math.min(16, Math.ceil(dt / (1 / 240))))
-      const h = dt / substeps
-      for (let i = 0; i < substeps; i++) {
-        state.v += (k * (target - state.p) - c * state.v) * h
-        state.p += state.v * h
+      const paint = () => {
+        const t = Math.max(0, Math.min(1, state.p))
+        const inScale = 0.86 + 0.14 * state.p
+        const outScale = 1 - 0.14 * t
+        const around = (s: number) =>
+          `translate(12 12) scale(${s}) translate(-12 -12)`
+        toNode.setAttribute("opacity", String(t))
+        toNode.setAttribute("transform", around(inScale))
+        fromNode.setAttribute("opacity", String(1 - t))
+        fromNode.setAttribute("transform", around(outScale))
       }
-      paint()
-      if (Math.abs(target - state.p) < 0.001 && Math.abs(state.v) < 0.02) {
+
+      if (
+        settled.current ||
+        (state.p === target && state.v === 0) ||
+        window.matchMedia(REDUCED_MOTION).matches
+      ) {
+        settled.current = false
         state.p = target
         state.v = 0
         paint()
         return
       }
+
+      let frame = 0
+      let last = performance.now()
+      const step = (now: number) => {
+        const dt = Math.min(0.25, (now - last) / 1000)
+        last = now
+        const substeps = Math.max(1, Math.min(16, Math.ceil(dt / (1 / 240))))
+        const h = dt / substeps
+        for (let i = 0; i < substeps; i++) {
+          state.v += (k * (target - state.p) - c * state.v) * h
+          state.p += state.v * h
+        }
+        paint()
+        if (Math.abs(target - state.p) < 0.001 && Math.abs(state.v) < 0.02) {
+          state.p = target
+          state.v = 0
+          paint()
+          return
+        }
+        frame = requestAnimationFrame(step)
+      }
       frame = requestAnimationFrame(step)
-    }
-    frame = requestAnimationFrame(step)
-    return () => cancelAnimationFrame(frame)
-  }, [at])
+      return () => cancelAnimationFrame(frame)
+    },
+    [at],
+  )
 
   return (
     <svg
       {...props}
+      ref={syncSpring}
       viewBox="0 0 24 24"
       fill="none"
       aria-hidden

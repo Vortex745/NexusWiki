@@ -1,6 +1,6 @@
 import * as TooltipPrimitive from "@radix-ui/react-tooltip"
 import { Progress as ProgressBar } from "../arc/progress/progress"
-import { useEffect, useId, useRef, useState, type ComponentProps } from "react"
+import { useCallback, useId, useRef, useState, useSyncExternalStore, type ComponentProps } from "react"
 
 import { cn } from "../../lib/cn"
 import {
@@ -37,6 +37,34 @@ function ProgressTooltip(props: ComponentProps<typeof TooltipPrimitive.Root>) {
   )
 }
 
+let secondClockNow = Date.now()
+let secondClockTimer: number | null = null
+const secondClockListeners = new Set<() => void>()
+
+function subscribeSecondClock(listener: () => void) {
+  secondClockListeners.add(listener)
+  if (secondClockTimer === null && typeof window !== "undefined") {
+    secondClockNow = Date.now()
+    secondClockTimer = window.setInterval(() => {
+      secondClockNow = Date.now()
+      for (const cb of secondClockListeners) cb()
+    }, 1000)
+  }
+  return () => {
+    secondClockListeners.delete(listener)
+    if (secondClockListeners.size === 0 && secondClockTimer !== null) {
+      window.clearInterval(secondClockTimer)
+      secondClockTimer = null
+    }
+  }
+}
+
+const subscribeIdleClock = () => () => {}
+
+function getSecondClockSnapshot() {
+  return secondClockNow
+}
+
 export function ImportProgress({
   fileName,
   progress,
@@ -59,7 +87,18 @@ export function ImportProgress({
   fileSize: number
 }) {
   const [open, setOpen] = useState(false)
-  const [now, setNow] = useState(Date.now())
+  const ticking =
+    progress.status === "uploading" || progress.status === "processing"
+  const subscribeClock = useCallback(
+    (listener: () => void) =>
+      ticking ? subscribeSecondClock(listener) : subscribeIdleClock(),
+    [ticking],
+  )
+  const now = useSyncExternalStore(
+    subscribeClock,
+    getSecondClockSnapshot,
+    getSecondClockSnapshot,
+  )
   const anchorRef = useRef<HTMLDivElement>(null)
   const tooltipRef = useRef<HTMLDivElement>(null)
   const tooltipId = useId()
@@ -93,13 +132,6 @@ export function ImportProgress({
     progress.status === "uploading" && uploadProgress
       ? estimateUploadRemainingMs(uploadProgress, now)
       : estimateImportRemainingMs(progress, processingStartedAt, now, fileSize)
-
-  useEffect(() => {
-    if (progress.status !== "uploading" && progress.status !== "processing")
-      return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [progress.status])
 
   return (
     <ProgressTooltip open={open} onOpenChange={setOpen} delayDuration={0}>

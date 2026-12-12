@@ -1,6 +1,6 @@
 import { ACCENTS, accentChain, createShader, playSweep } from "glimm"
 import type { SweepHandle } from "glimm"
-import { useCallback, useEffect, useRef } from "react"
+import { useCallback, useRef } from "react"
 import type { RefObject } from "react"
 
 /**
@@ -51,16 +51,6 @@ export function useAccentSweep(canvasRef: RefObject<HTMLCanvasElement | null>): 
   const shaderRef = useRef<ReturnType<typeof createShader>>(null)
   const sweepRef = useRef<SweepHandle | null>(null)
 
-  useEffect(
-    () => () => {
-      sweepRef.current?.cancel()
-      shaderRef.current?.destroy()
-      shaderRef.current = null
-      sweepRef.current = null
-    },
-    [],
-  )
-
   return useCallback(() => {
     // glimm's core does not check this itself — its dist reads contain no
     // matchMedia call at all — so the guard belongs here.
@@ -101,13 +91,13 @@ export function useAccentSweep(canvasRef: RefObject<HTMLCanvasElement | null>): 
       easing: "easeOutExpo",
     })
     sweepRef.current = sweep
-    sweep.done.then(
-      () => {
-        if (sweepRef.current === sweep) sweepRef.current = null
-      },
-      () => {
-        if (sweepRef.current === sweep) sweepRef.current = null
-      },
-    )
+    const dispose = () => {
+      if (sweepRef.current === sweep) sweepRef.current = null
+      if (shaderRef.current === shader) {
+        shader.destroy()
+        shaderRef.current = null
+      }
+    }
+    sweep.done.then(dispose, dispose)
   }, [canvasRef])
 }

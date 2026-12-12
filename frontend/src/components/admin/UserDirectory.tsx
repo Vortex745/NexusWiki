@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { Button as UiButton } from "../ui/Button"
@@ -70,6 +70,7 @@ export function UserDirectory({
   const { showToast } = useAppShell()
   const queryClient = useQueryClient()
   const [query, setQuery] = useState(q)
+  const [prevQ, setPrevQ] = useState(q)
   // AC-04: exactly one pending mutation, and one disable awaiting its
   // confirmation. Closing the dialog never fires the request.
   const [busyId, setBusyId] = useState<string | null>(null)
@@ -83,22 +84,36 @@ export function UserDirectory({
   // The search box debounces: typing never fires one request per keystroke,
   // and every accepted query resets paging to the first page.
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const latestQRef = useRef(q)
+  latestQRef.current = q
+  const onSearchChangeRef = useRef(onSearchChange)
+  onSearchChangeRef.current = onSearchChange
 
   // Back/forward and external search changes flow back into the input.
-  useEffect(() => {
+  if (prevQ !== q) {
+    setPrevQ(q)
     setQuery(q)
-  }, [q])
+  }
 
-  useEffect(() => {
+  const clearDebounceOnUnmount = useCallback((node: HTMLElement | null) => {
+    if (!node) return
+    return () => {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current)
+        debounceRef.current = null
+      }
+    }
+  }, [])
+
+  const handleQueryChange = (raw: string) => {
+    setQuery(raw)
     if (debounceRef.current) clearTimeout(debounceRef.current)
     debounceRef.current = setTimeout(() => {
-      const next = query.trim()
-      if (next !== q) onSearchChange(next)
+      debounceRef.current = null
+      const next = raw.trim()
+      if (next !== latestQRef.current) onSearchChangeRef.current(next)
     }, 250)
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current)
-    }
-  }, [query, q, onSearchChange])
+  }
 
   const usersQuery = useQuery(
     adminUsersQueryOptions({
@@ -248,7 +263,7 @@ export function UserDirectory({
   ]
 
   return (
-    <section aria-label="用户目录" className="flex flex-col gap-3">
+    <section ref={clearDebounceOnUnmount} aria-label="用户目录" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-ink">用户目录</h2>
         <div className="flex min-w-0 items-center gap-2">
@@ -271,7 +286,7 @@ export function UserDirectory({
               placeholder="搜索账号 ID"
               value={query}
               onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setQuery(event.target.value)
+                handleQueryChange(event.target.value)
               }
               className="h-8 pr-8 text-[0.8rem]"
             />

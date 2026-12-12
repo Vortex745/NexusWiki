@@ -1,102 +1,136 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import { REVEAL_TOKEN_MS, revealTo, tokenBoundaries } from "@core/stream_reveal"
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  )
+}
+
+export interface StreamRevealController {
+  sync(text: string, boundaries: number[], complete: boolean): number
+  getSnapshot(): number
+  subscribeActive(listener: () => void): () => void
+}
+
+export function createStreamRevealController(
+  initialText: string,
+  fromZero: boolean,
+  complete: boolean,
+): StreamRevealController {
+  let targetLength = initialText.length
+  let boundaries: number[] = []
+  let shown = fromZero && !complete ? 0 : initialText.length
+  let dueMs = 0
+  let lastTickMs = 0
+  let frameId: number | null = null
+  let loopGeneration = 0
+  const listeners = new Set<() => void>()
+
+  const stopFrame = () => {
+    if (frameId !== null) {
+      cancelAnimationFrame(frameId)
+      frameId = null
+      loopGeneration += 1
+    }
+  }
+
+  const emit = () => {
+    for (const listener of listeners) listener()
+  }
+
+  const tick = (now: number) => {
+    frameId = null
+    const elapsed = lastTickMs ? now - lastTickMs : 0
+    lastTickMs = now
+    dueMs += elapsed
+    const due = Math.floor(dueMs / REVEAL_TOKEN_MS)
+    if (due <= 0) {
+      if (listeners.size > 0 && shown < targetLength) {
+        frameId = requestAnimationFrame(tick)
+      } else {
+        loopGeneration += 1
+      }
+      return
+    }
+    dueMs -= due * REVEAL_TOKEN_MS
+    const next = revealTo(shown, targetLength, due, boundaries)
+    if (next > shown) {
+      shown = next
+      emit()
+    }
+    if (listeners.size > 0 && shown < targetLength) {
+      frameId = requestAnimationFrame(tick)
+    } else {
+      loopGeneration += 1
+    }
+  }
+
+  const startLoop = () => {
+    if (frameId !== null || shown >= targetLength) return
+    lastTickMs = 0
+    frameId = requestAnimationFrame(tick)
+  }
+
+  return {
+    sync(text: string, nextBoundaries: number[], isComplete: boolean): number {
+      targetLength = text.length
+      boundaries = nextBoundaries
+      if (shown > targetLength) {
+        // Regenerate and edit truncate the message: drop the stale tail.
+        shown = targetLength
+      }
+      if (isComplete || prefersReducedMotion()) {
+        stopFrame()
+        shown = targetLength
+        return -1
+      }
+      return shown < targetLength ? loopGeneration : -1
+    },
+    getSnapshot() {
+      return shown
+    },
+    subscribeActive(listener: () => void) {
+      listeners.add(listener)
+      startLoop()
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) stopFrame()
+      }
+    },
+  }
+}
+
+const subscribeIdle = () => () => {}
 
 /**
  * Reveals answer text one streamed token at a time instead of painting every SSE
  * delta the moment it lands.
- *
- * `fromZero` is what makes the burst case work. The knowledge routes withhold
- * draft tokens until the Critic approves, so the entire reply and the terminal
- * `done` frame arrive together: by the time the text part mounts, the text is
- * already complete, and "already complete when I mounted" would otherwise be
- * indistinguishable from "this is history". The caller decides that from the
- * message, which mounts while the run is still open and empty.
- *
- * `complete` ends the reveal with the run. A finished run never gets to type
- * after the fact: without this, a burst reply keeps typing hundreds of
- * milliseconds after the process steps have already settled, which reads as
- * the answer arriving late.
  */
 export function useStreamReveal(
   text: string,
   fromZero = false,
   complete = false,
 ): string {
-  const targetRef = useRef(text)
-  const shownRef = useRef(fromZero && !complete ? 0 : text.length)
-  const boundariesRef = useRef<number[]>([])
-  /** Milliseconds banked toward the next token; the frame rate is not the clock. */
-  const dueRef = useRef(0)
-  const lastTickRef = useRef(0)
-  const frameRef = useRef<number | null>(null)
-  const [shown, setShown] = useState(() =>
-    fromZero && !complete ? 0 : text.length,
+  const [controller] = useState(() =>
+    createStreamRevealController(text, fromZero, complete),
   )
   const boundaries = useMemo(() => tokenBoundaries(text), [text])
-  targetRef.current = text
-  boundariesRef.current = boundaries
+  const activeKey = controller.sync(text, boundaries, complete)
 
-  useEffect(() => {
-    if (shownRef.current > text.length) {
-      // Regenerate and edit truncate the message: drop the stale tail instead of
-      // leaving the reveal ahead of the text it is supposed to be showing.
-      shownRef.current = text.length
-      setShown(text.length)
-    }
-    if (
-      complete ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
-    ) {
-      if (frameRef.current !== null) {
-        cancelAnimationFrame(frameRef.current)
-        frameRef.current = null
-      }
-      shownRef.current = text.length
-      setShown(text.length)
-      return
-    }
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      activeKey >= 0 ? controller.subscribeActive(listener) : subscribeIdle(),
+    [controller, activeKey],
+  )
+  const shown = useSyncExternalStore(
+    subscribe,
+    controller.getSnapshot,
+    controller.getSnapshot,
+  )
 
-    // One loop follows the latest target. Restarting this loop for every SSE
-    // delta cancels the pending frame faster than it can paint, which makes a
-    // fast stream appear only after the final chunk arrives.
-    if (frameRef.current !== null || shownRef.current >= text.length) return
-    lastTickRef.current = 0
-    const tick = (now: number) => {
-      frameRef.current = null
-      const elapsed = lastTickRef.current ? now - lastTickRef.current : 0
-      lastTickRef.current = now
-      dueRef.current += elapsed
-      const due = Math.floor(dueRef.current / REVEAL_TOKEN_MS)
-      if (due <= 0) {
-        frameRef.current = requestAnimationFrame(tick)
-        return
-      }
-      dueRef.current -= due * REVEAL_TOKEN_MS
-      const next = revealTo(shownRef.current, targetRef.current.length, due, boundariesRef.current)
-      if (next > shownRef.current) {
-        shownRef.current = next
-        setShown(next)
-      }
-      if (shownRef.current < targetRef.current.length) {
-        frameRef.current = requestAnimationFrame(tick)
-      }
-    }
-    frameRef.current = requestAnimationFrame(tick)
-  }, [text, complete])
-
-  useEffect(() => {
-    return () => {
-      if (frameRef.current !== null) {
-        cancelAnimationFrame(frameRef.current)
-        frameRef.current = null
-      }
-    }
-  }, [])
-
-  // Completion is a render-time state change. Returning the target here makes
-  // the final answer paint in the same commit as the terminal trace instead of
-  // waiting for the effect below to schedule a second render after the steps
-  // collapse.
   return complete || shown >= text.length ? text : text.slice(0, shown)
 }

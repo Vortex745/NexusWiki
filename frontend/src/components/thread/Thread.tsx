@@ -46,8 +46,8 @@ import {
 } from "../ui/icons"
 import {
   createContext,
+  useCallback,
   useContext,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -130,11 +130,12 @@ export function Thread({
   )
   // One capability read per page, after the thread is actually mounted. The
   // store ignores repeat mounts once the state is no longer `unknown`.
-  useEffect(() => {
-    void conversationStore.loadReasoningCapability()
+  const loadReasoningOnMount = useCallback((node: HTMLDivElement | null) => {
+    if (node) void conversationStore.loadReasoningCapability()
   }, [])
   return (
     <ThreadPrimitive.Root
+      ref={loadReasoningOnMount}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
       style={{ "--thread-max-width": "48rem" } as CSSProperties}
     >
@@ -315,15 +316,22 @@ function ComposerSurface({
 }) {
   const { value, setText } = unstable_useComposerInput()
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const [active, setActive] = useState(-1)
+  const [activeState, setActiveState] = useState<{
+    value: string
+    index: number
+  }>({ value, index: -1 })
+  const active = activeState.value === value ? activeState.index : -1
+  const setActive = (next: number | ((current: number) => number)) => {
+    setActiveState((previous) => {
+      const current = previous.value === value ? previous.index : -1
+      const index = typeof next === "function" ? next(current) : next
+      return { value, index }
+    })
+  }
   const { suggestions, prefixLength } = useMemo(
     () => findCompletion(value),
     [value],
   )
-
-  useEffect(() => {
-    setActive(-1)
-  }, [value])
 
   const apply = (suggestion: string) => {
     const next = value.slice(0, value.length - prefixLength) + suggestion
@@ -405,10 +413,7 @@ function RetrievalModeControl() {
   const jevConfigured = useSignedInSession()?.jevConfigured === true
   const { openSagJevWarning } = useAppShell()
   const [open, setOpen] = useState(false)
-
-  useEffect(() => {
-    if (isRunning) setOpen(false)
-  }, [isRunning])
+  if (isRunning && open) setOpen(false)
 
   const label = retrievalMode === "sag" ? "SAG" : "默认"
   return (
@@ -457,10 +462,7 @@ function ReasoningEffortControl() {
   const isRunning = useAuiState((s) => s.thread.isRunning)
   const { reasoning } = useConversation()
   const [open, setOpen] = useState(false)
-
-  useEffect(() => {
-    if (isRunning) setOpen(false)
-  }, [isRunning])
+  if (isRunning && open) setOpen(false)
 
   if (reasoning.status !== "ready" || reasoning.effort === null) return null
   const effort = reasoning.effort
@@ -474,7 +476,7 @@ function ReasoningEffortControl() {
         label={label}
         mainAriaLabel={`思考强度：${label}`}
         disabled={isRunning}
-        open={open}
+        open={open && !isRunning}
         onOpenChange={setOpen}
         actions={reasoning.levels.map((level) => ({
           label: REASONING_EFFORT_LABEL[level],

@@ -13,7 +13,8 @@ import { Textarea } from "@/components/arc/textarea/textarea"
 import { Input } from "@/components/arc/input/input"
 import { SearchField } from "../arc/search-field/search-field"
 import { ConfirmDialog, PanelDialog } from "../ui/Dialog"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 import {
@@ -69,6 +70,22 @@ function wikiMarkdown(content: string): string {
     )
 }
 
+const EMPTY_GRAPH = {
+  nodes: [] as Array<{ slug: string; title: string; pageType: string }>,
+  edges: [] as Array<{ source: string; target: string }>,
+}
+const EMPTY_INDEX_PAGES: Array<{
+  slug: string
+  title: string
+  summary: string
+  folderId: string
+}> = []
+const EMPTY_FOLDERS: WikiFolderPayload[] = []
+const EMPTY_JOBS: WikiJobPayload[] = []
+const EMPTY_ISSUES: WikiIssuePayload[] = []
+const EMPTY_FINDINGS: Array<{ slug: string; kind: string; target?: string }> = []
+const EMPTY_PAGES: WikiPagePayload[] = []
+
 export function WikiDialog({
   open,
   knowledgeBase,
@@ -81,40 +98,18 @@ export function WikiDialog({
   onClose: () => void
 }) {
   const { showToast, openDocument } = useAppShell()
+  const queryClient = useQueryClient()
   const kbId = knowledgeBase?.id ?? ""
   const contextKey = useRef("")
   contextKey.current = `${kbId}:${open}`
   const pageRequest = useRef(0)
+  const searchTimerRef = useRef<number | null>(null)
+  const sessionKey = open && kbId ? kbId : "closed"
+  const [prevSessionKey, setPrevSessionKey] = useState(sessionKey)
   const [view, setView] = useState<View>("pages")
-  const [enabled, setEnabled] = useState(false)
   const [query, setQuery] = useState("")
-  const [pages, setPages] = useState<WikiPagePayload[]>([])
-  const [total, setTotal] = useState(0)
+  const [debouncedQuery, setDebouncedQuery] = useState("")
   const [offset, setOffset] = useState(0)
-  const [pagesLoading, setPagesLoading] = useState(false)
-  const [refreshVersion, setRefreshVersion] = useState(0)
-  const [indexPages, setIndexPages] = useState<
-    Array<{
-      slug: string
-      title: string
-      summary: string
-      folderId: string
-    }>
-  >([])
-  const [graph, setGraph] = useState<{
-    nodes: Array<{ slug: string; title: string; pageType: string }>
-    edges: Array<{ source: string; target: string }>
-  }>({ nodes: [], edges: [] })
-  const [folders, setFolders] = useState<WikiFolderPayload[]>([])
-  const [jobs, setJobs] = useState<WikiJobPayload[]>([])
-  const [issues, setIssues] = useState<WikiIssuePayload[]>([])
-  const [findings, setFindings] = useState<
-    Array<{
-      slug: string
-      kind: string
-      target?: string
-    }>
-  >([])
   const [selected, setSelected] = useState<WikiPagePayload | null>(null)
   const [sources, setSources] = useState<Array<{ id: string; title: string }>>(
     [],
@@ -134,17 +129,64 @@ export function WikiDialog({
   const [renameValue, setRenameValue] = useState("")
   const [issueText, setIssueText] = useState("")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [agentMessage, setAgentMessage] = useState("")
   const [agentReply, setAgentReply] = useState("")
   const [agentCalls, setAgentCalls] = useState<
     Array<{ tool: string; outcome: string }>
   >([])
 
-  const refresh = useCallback(async () => {
-    if (!kbId) return
-    const key = contextKey.current
-    try {
+  if (prevSessionKey !== sessionKey) {
+    setPrevSessionKey(sessionKey)
+    if (open && kbId) {
+      setView("pages")
+      setSelected(null)
+      setEditing(false)
+      setCreating(false)
+      setQuery("")
+      setDebouncedQuery("")
+      setOffset(0)
+      setActionError(null)
+    }
+  }
+
+  const cleanupSearchTimer = useCallback((node: HTMLDivElement | null) => {
+    if (!node && searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current)
+      searchTimerRef.current = null
+    }
+  }, [])
+
+  const handleSearchChange = (next: string) => {
+    setQuery(next)
+    setOffset(0)
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current)
+    }
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null
+      setDebouncedQuery(next)
+    }, 180)
+  }
+
+  const overviewQuery = useQuery({
+    queryKey: ["wiki-overview", kbId, canAdmin],
+    enabled: open && Boolean(kbId),
+    staleTime: 0,
+    retry: false,
+    refetchInterval: (queryState) => {
+      const currentJobs = queryState.state.data?.jobs ?? []
+      return currentJobs.some(
+        (job) => job.status === "pending" || job.status === "running",
+      )
+        ? 3000
+        : false
+    },
+    queryFn: async () => {
+      const hadOverview = Boolean(
+        queryClient.getQueryState(["wiki-overview", kbId, canAdmin])
+          ?.dataUpdatedAt,
+      )
       const [settings, folderData, indexData, graphData] = await Promise.all([
         wikiApi.settings(kbId),
         wikiApi.folders(kbId),
@@ -158,79 +200,71 @@ export function WikiDialog({
             wikiApi.lint(kbId),
           ])
         : [{ jobs: [] }, { issues: [] }, { findings: [] }]
-      if (contextKey.current !== key) return
-      setEnabled(settings.enabled)
-      setIndexPages(indexData.groups.flatMap((group) => group.pages))
-      setGraph(graphData)
-      setRefreshVersion((value) => value + 1)
-      setFolders(folderData.folders)
-      setJobs(jobData.jobs)
-      setIssues(issueData.issues)
-      setFindings(lintData.findings)
-      setError(null)
-    } catch (cause) {
-      if (contextKey.current === key)
-        setError(cause instanceof Error ? cause.message : "Wiki 读取失败")
-    }
-  }, [kbId, canAdmin])
+      if (hadOverview) {
+        void queryClient.invalidateQueries({ queryKey: ["wiki-pages", kbId] })
+      }
+      return {
+        enabled: settings.enabled,
+        indexPages: indexData.groups.flatMap((group) => group.pages),
+        graph: graphData,
+        folders: folderData.folders,
+        jobs: jobData.jobs,
+        issues: issueData.issues,
+        findings: lintData.findings,
+      }
+    },
+  })
 
-  useEffect(() => {
-    if (!open || !kbId) return
-    setView("pages")
-    setSelected(null)
-    setQuery("")
-    setOffset(0)
-    setPages([])
-    void refresh()
-  }, [open, kbId, refresh])
+  const pagesQuery = useQuery({
+    queryKey: ["wiki-pages", kbId, debouncedQuery, canAdmin, offset],
+    enabled: open && Boolean(kbId),
+    staleTime: 0,
+    retry: false,
+    queryFn: () => wikiApi.pages(kbId, debouncedQuery, canAdmin, offset, 50),
+  })
 
-  useEffect(() => {
-    if (
-      !open ||
-      !jobs.some((job) => job.status === "pending" || job.status === "running")
-    )
-      return
-    const timer = window.setTimeout(() => {
-      void refresh()
-    }, 3000)
-    return () => window.clearTimeout(timer)
-  }, [open, jobs, refresh])
+  const enabled = overviewQuery.data?.enabled ?? false
+  const indexPages = overviewQuery.data?.indexPages ?? EMPTY_INDEX_PAGES
+  const graph = overviewQuery.data?.graph ?? EMPTY_GRAPH
+  const folders = overviewQuery.data?.folders ?? EMPTY_FOLDERS
+  const jobs = overviewQuery.data?.jobs ?? EMPTY_JOBS
+  const issues = overviewQuery.data?.issues ?? EMPTY_ISSUES
+  const findings = overviewQuery.data?.findings ?? EMPTY_FINDINGS
+  const pages = pagesQuery.data?.pages ?? EMPTY_PAGES
+  const total = pagesQuery.data?.total ?? 0
+  const pagesLoading = pagesQuery.isPending || pagesQuery.isFetching
+  const overviewError = overviewQuery.error
+    ? overviewQuery.error instanceof Error
+      ? overviewQuery.error.message
+      : "Wiki 读取失败"
+    : null
+  const pagesError = pagesQuery.error
+    ? pagesQuery.error instanceof Error
+      ? pagesQuery.error.message
+      : "页面读取失败"
+    : null
+  const error = actionError ?? overviewError ?? pagesError
 
-  useEffect(() => {
-    if (!open || !kbId) return
-    let active = true
-    setPagesLoading(true)
-    const timer = window.setTimeout(() => {
-      void wikiApi
-        .pages(kbId, query, canAdmin, offset, 50)
-        .then((data) => {
-          if (!active) return
-          setPages(data.pages)
-          setTotal(data.total)
-        })
-        .catch((cause: unknown) => {
-          if (active)
-            setError(cause instanceof Error ? cause.message : "页面读取失败")
-        })
-        .finally(() => {
-          if (active) setPagesLoading(false)
-        })
-    }, 180)
-    return () => {
-      active = false
-      window.clearTimeout(timer)
-    }
-  }, [open, kbId, query, canAdmin, offset, refreshVersion])
+  const refresh = useCallback(async () => {
+    if (!kbId) return
+    setActionError(null)
+    await Promise.all([
+      queryClient.refetchQueries({
+        queryKey: ["wiki-overview", kbId, canAdmin],
+      }),
+      queryClient.refetchQueries({ queryKey: ["wiki-pages", kbId] }),
+    ])
+  }, [kbId, canAdmin, queryClient])
 
   const run = async (action: () => Promise<unknown>, message: string) => {
     setBusy(true)
-    setError(null)
+    setActionError(null)
     try {
       await action()
       await refresh()
       showToast(message)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Wiki 操作失败")
+      setActionError(cause instanceof Error ? cause.message : "Wiki 操作失败")
     } finally {
       setBusy(false)
     }
@@ -261,10 +295,10 @@ export function WikiDialog({
         summary: detail.page.summary,
       })
       setView("pages")
-      setError(null)
+      setActionError(null)
     } catch (cause) {
       if (contextKey.current === key && pageRequest.current === request) {
-        setError(cause instanceof Error ? cause.message : "页面读取失败")
+        setActionError(cause instanceof Error ? cause.message : "页面读取失败")
       }
     }
   }
@@ -460,15 +494,12 @@ export function WikiDialog({
             className={`${selected || editing || creating ? "max-md:hidden" : ""} flex w-72 flex-none flex-col border-r border-line max-md:w-full max-md:flex-1 max-md:border-r-0`}
           >
             <div className="flex gap-2 border-b border-line p-3">
-              <div className="min-w-0 flex-1">
+              <div ref={cleanupSearchTimer} className="min-w-0 flex-1">
                 <SearchField
                   aria-label="搜索 Wiki 页面"
                   clearLabel="清空 Wiki 搜索"
                   value={query}
-                  onValueChange={(next) => {
-                    setQuery(next)
-                    setOffset(0)
-                  }}
+                  onValueChange={handleSearchChange}
                   placeholder="搜索页面"
                 />
               </div>

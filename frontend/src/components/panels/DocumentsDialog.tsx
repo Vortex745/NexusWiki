@@ -4,7 +4,8 @@ import { Input } from "@/components/arc/input/input"
 import { ConfirmDialog, PanelBody, PanelDialog } from "../ui/Dialog"
 import { DangerNote, InlineMessage } from "../ui/containers"
 import { FileText, NotebookPen, RefreshCw } from "../ui/icons"
-import { useEffect, useState } from "react"
+import { useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 
 import { Icon } from "../ui/Icon"
 import { Button, Select, StatusBadge } from "../ui/Controls"
@@ -25,7 +26,6 @@ import {
   retireSource,
   retryDocument,
   type DocumentCatalogEntryPayload,
-  type DocumentCatalogPayload,
   type DocumentCatalogView,
   type DocumentFolderPayload,
 } from "../../lib/api"
@@ -363,18 +363,21 @@ export function DocumentsDialog({
   onClose: () => void
 }) {
   const kbId = knowledgeBase?.id ?? null
-  // The browse session: (kbId, view) is restored from storage exactly once
+  // The browse session: (kbId, view) is restored from storage synchronously
   // per open/switch, so opening the dialog never fetches twice.
   const [session, setSession] = useState<{
     kbId: string
     view: DocumentCatalogView
-  } | null>(null)
-  const view = session?.kbId === kbId ? session.view : null
-  const [catalog, setCatalog] = useState<DocumentCatalogPayload | null>(null)
-  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">(
-    "idle",
-  )
-  const [error, setError] = useState<string | null>(null)
+  } | null>(() => (open && kbId ? { kbId, view: readStoredView(kbId) } : null))
+  if (open && kbId && session?.kbId !== kbId) {
+    setSession({ kbId, view: readStoredView(kbId) })
+  }
+  const view =
+    open && kbId
+      ? session?.kbId === kbId
+        ? session.view
+        : readStoredView(kbId)
+      : null
   // Ticket 12 (DOC-01B): bumped after an admin action so the list refetches.
   const [refreshTick, setRefreshTick] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -390,10 +393,6 @@ export function DocumentsDialog({
   const [deleteTarget, setDeleteTarget] =
     useState<DocumentCatalogEntryPayload | null>(null)
 
-  // The directories of this knowledge base, read from the REGISTRY rather than
-  // the catalog facets: an empty folder is still a folder someone can name,
-  // file into, or delete.
-  const [folders, setFolders] = useState<DocumentFolderPayload[]>([])
   const [creatingFolder, setCreatingFolder] = useState(false)
   /** The folder whose name is being edited, or null while nothing is renaming. */
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null)
@@ -401,25 +400,82 @@ export function DocumentsDialog({
   const [folderToDelete, setFolderToDelete] =
     useState<DocumentFolderPayload | null>(null)
 
-  useEffect(() => {
-    if (!open || !kbId) {
-      setFolders([])
-      return
+  const [wasOpen, setWasOpen] = useState(open)
+  if (wasOpen !== open) {
+    setWasOpen(open)
+    if (!open) {
+      setCreatingFolder(false)
+      setRenamingFolder(null)
+      setFolderDraft("")
     }
-    let discarded = false
-    void fetchDocumentFolders(kbId)
-      .then((list) => {
-        if (!discarded) setFolders(list)
-      })
-      .catch(() => {
+  }
+
+  // The directories of this knowledge base, read from the REGISTRY rather than
+  // the catalog facets: an empty folder is still a folder someone can name,
+  // file into, or delete.
+  const foldersQuery = useQuery({
+    queryKey: ["document-folders", kbId, refreshTick],
+    enabled: open && Boolean(kbId),
+    staleTime: 0,
+    retry: false,
+    queryFn: () =>
+      fetchDocumentFolders(kbId!).catch(() => {
         // A failed directory list must not hide the documents: the filter simply
         // falls back to the names the catalog itself reports.
-        if (!discarded) setFolders([])
-      })
-    return () => {
-      discarded = true
-    }
-  }, [open, kbId, refreshTick])
+        return [] as DocumentFolderPayload[]
+      }),
+  })
+  const folders = open && kbId ? (foldersQuery.data ?? []) : []
+
+  const catalogQuery = useQuery({
+    queryKey: ["kb-documents", kbId, view, refreshTick],
+    enabled: open && Boolean(kbId) && view !== null,
+    staleTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const currentKbId = kbId!
+      const currentView = view!
+      persistView(currentKbId, currentView)
+      const payload = await fetchKnowledgeBaseDocuments(
+        currentKbId,
+        currentView,
+        PAGE_SIZE,
+      )
+      // A persisted page can fall off the end after deletions — snap back
+      // to the true last page instead of rendering a misleading empty state.
+      if (
+        payload.documents.length === 0 &&
+        payload.total > 0 &&
+        currentView.page > 1
+      ) {
+        const snappedView = {
+          ...currentView,
+          page: Math.max(1, Math.ceil(payload.total / PAGE_SIZE)),
+        }
+        persistView(currentKbId, snappedView)
+        setSession((previous) =>
+          previous?.kbId === currentKbId
+            ? { kbId: currentKbId, view: snappedView }
+            : previous,
+        )
+      }
+      return payload
+    },
+  })
+  const catalog = catalogQuery.data ?? null
+  const status: "idle" | "loading" | "ready" | "error" =
+    !open || !kbId || !view
+      ? "idle"
+      : catalogQuery.isPending || catalogQuery.isFetching
+        ? "loading"
+        : catalogQuery.isError
+          ? "error"
+          : "ready"
+  const error = catalogQuery.error
+    ? catalogQuery.error instanceof Error
+      ? catalogQuery.error.message
+      : String(catalogQuery.error)
+    : null
 
   const selectedFolderName = view?.folder ?? ""
   const selectedFolder =
@@ -510,60 +566,21 @@ export function DocumentsDialog({
     )
   }
 
-  useEffect(() => {
-    if (!open || !kbId) return
-    if (view === null) {
-      setSession({ kbId, view: readStoredView(kbId) })
-      setStatus("loading")
-      return
-    }
-    let discarded = false
-    setStatus("loading")
-    setError(null)
-    fetchKnowledgeBaseDocuments(kbId, view, PAGE_SIZE)
-      .then((payload) => {
-        if (discarded) return
-        setCatalog(payload)
-        setStatus("ready")
-        // A persisted page can fall off the end after deletions — snap back
-        // to the true last page instead of rendering a misleading empty state.
-        if (
-          payload.documents.length === 0 &&
-          payload.total > 0 &&
-          view.page > 1
-        ) {
-          setSession({
-            kbId,
-            view: {
-              ...view,
-              page: Math.max(1, Math.ceil(payload.total / PAGE_SIZE)),
-            },
-          })
-        }
-      })
-      .catch((err: unknown) => {
-        if (discarded) return
-        setError(err instanceof Error ? err.message : String(err))
-        setStatus("error")
-      })
-    persistView(kbId, view)
-    return () => {
-      discarded = true
-    }
-  }, [open, kbId, view, refreshTick])
-
   const totalPages = catalog
     ? Math.max(1, Math.ceil(catalog.total / PAGE_SIZE))
     : 1
-  const setViewPage = (page: number) =>
-    view &&
-    setSession({
-      kbId: kbId ?? "",
-      view: { ...view, page: Math.min(Math.max(1, page), totalPages) },
-    })
-  const setFilter = (patch: Partial<DocumentCatalogView>) =>
-    view &&
-    setSession({ kbId: kbId ?? "", view: { ...view, ...patch, page: 1 } })
+  const setViewPage = (page: number) => {
+    if (!view || !kbId) return
+    const nextView = { ...view, page: Math.min(Math.max(1, page), totalPages) }
+    persistView(kbId, nextView)
+    setSession({ kbId, view: nextView })
+  }
+  const setFilter = (patch: Partial<DocumentCatalogView>) => {
+    if (!view || !kbId) return
+    const nextView = { ...view, ...patch, page: 1 }
+    persistView(kbId, nextView)
+    setSession({ kbId, view: nextView })
+  }
 
   return (
     <PanelDialog
@@ -787,9 +804,7 @@ export function DocumentsDialog({
                 variant="ghost"
                 size="sm"
                 type="button"
-                onClick={() =>
-                  view && setSession({ kbId: kbId ?? "", view: { ...view } })
-                }
+                onClick={() => void catalogQuery.refetch()}
                 className="mt-2 hover:underline"
               >
                 重试

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties, type ReactNode } from "react"
+import { useCallback, useRef, type CSSProperties, type ReactNode } from "react"
 import {
   Dialog as ArcDialog,
   DialogContent as ArcDialogContent,
@@ -160,10 +160,17 @@ export function Dialog({
   const wasOpen = useRef(false)
   const onOpenRef = useRef(onOpen)
   onOpenRef.current = onOpen
-  useEffect(() => {
-    if (open && !wasOpen.current) onOpenRef.current?.()
-    wasOpen.current = open
-  }, [open])
+  const bodyRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) {
+        wasOpen.current = false
+        return
+      }
+      if (open && !wasOpen.current) onOpenRef.current?.()
+      wasOpen.current = open
+    },
+    [open],
+  )
   return (
     <DialogShell
       open={open}
@@ -184,6 +191,7 @@ export function Dialog({
         </div>
       ) : null}
       <div
+        ref={bodyRef}
         className={cn(
           "flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-5 max-md:px-4",
           bodyClassName,

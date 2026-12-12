@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { QueryClientProvider, useQueryClient } from "@tanstack/react-query"
+import { QueryClientProvider, useQuery } from "@tanstack/react-query"
 
 import { AppShell } from "./components/AppShell"
 import { Alert } from "./components/arc/alert/alert"
@@ -41,11 +41,14 @@ import {
 import { MemoryProvider } from "./runtime/MemoryContext"
 import { PromptComposerProvider } from "./runtime/PromptComposerContext"
 import { ConversationRuntimeProvider } from "./runtime/ConversationRuntimeProvider"
-import { SessionProvider, useSession } from "./runtime/SessionContext"
+import { SessionProvider, useSession, type SessionState } from "./runtime/SessionContext"
 
-export function AppProviders({ children }: { children: React.ReactNode }) {
-  const [queryClient] = useState(() => createQueryClient())
-  useEffect(() => {
+let motionInputSubscribers = 0
+let motionInputTeardown: (() => void) | null = null
+
+function subscribeMotionInput(listener: () => void): () => void {
+  void listener
+  if (motionInputSubscribers++ === 0 && typeof document !== "undefined") {
     const root = document.documentElement
     const previous = root.getAttribute("data-motion-input")
     const pointer = () => root.setAttribute("data-motion-input", "pointer")
@@ -53,37 +56,49 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     keyboard()
     document.addEventListener("pointerdown", pointer, true)
     document.addEventListener("keydown", keyboard, true)
-    return () => {
+    motionInputTeardown = () => {
       document.removeEventListener("pointerdown", pointer, true)
       document.removeEventListener("keydown", keyboard, true)
       if (previous === null) root.removeAttribute("data-motion-input")
       else root.setAttribute("data-motion-input", previous)
     }
-  }, [])
+  }
+  return () => {
+    if (--motionInputSubscribers === 0) {
+      motionInputTeardown?.()
+      motionInputTeardown = null
+    }
+  }
+}
+
+const getStaticNull = () => null
+
+export function AppProviders({ children }: { children: React.ReactNode }) {
+  const [queryClient] = useState(() => createQueryClient())
+  const previousIdentity = useRef<string>("loading")
+  useSyncExternalStore(subscribeMotionInput, getStaticNull, getStaticNull)
+
+  const handleSessionChange = useCallback(
+    (next: SessionState) => {
+      const identity = next.status === "signed-in" ? next.session.subjectId : next.status
+      const jevConfigured = next.status === "signed-in" && next.session.jevConfigured === true
+      if (previousIdentity.current !== identity || !jevConfigured) {
+        conversationStore.resetRetrievalMode()
+      }
+      if (previousIdentity.current === identity) return
+      previousIdentity.current = identity
+      queryClient.clear()
+    },
+    [queryClient],
+  )
+
   return (
     <QueryClientProvider client={queryClient}>
-      <SessionProvider>
-        <SessionQueryReset />
+      <SessionProvider onStateChange={handleSessionChange}>
         <SessionBoundary>{children}</SessionBoundary>
       </SessionProvider>
     </QueryClientProvider>
   )
-}
-
-/** Keep cached reads and the retrieval mode scoped to the signed-in identity. */
-function SessionQueryReset() {
-  const queryClient = useQueryClient()
-  const { state } = useSession()
-  const identity = state.status === "signed-in" ? state.session.subjectId : state.status
-  const jevConfigured = state.status === "signed-in" && state.session.jevConfigured === true
-  const previous = useRef(identity)
-  useEffect(() => {
-    if (previous.current !== identity || !jevConfigured) conversationStore.resetRetrievalMode()
-    if (previous.current === identity) return
-    previous.current = identity
-    queryClient.clear()
-  }, [identity, jevConfigured, queryClient])
-  return null
 }
 
 /**
@@ -140,7 +155,13 @@ export function ChatWorkspace() {
   const { state, refresh: refreshSession } = useSession()
   const canAdmin = state.status === "signed-in" && state.session.scopes.includes("admin")
 
-  const [attachments, setAttachments] = useState<Attachment[]>([])
+  const { activeThreadId, messages } = useConversation()
+  const latestAssistantId =
+    [...messages].reverse().find((message) => message.role === "assistant")
+      ?.id ?? null
+  const latestAssistantIdRef = useRef(latestAssistantId)
+  latestAssistantIdRef.current = latestAssistantId
+
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const [memoryOpen, setMemoryOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -160,9 +181,11 @@ export function ChatWorkspace() {
   const [trace, setTrace] = useState<{
     open: boolean
     messageId: string | null
+    forLatestId: string | null
   }>({
     open: false,
     messageId: null,
+    forLatestId: null,
   })
 
   const showToast = useCallback(
@@ -171,14 +194,22 @@ export function ChatWorkspace() {
     [],
   )
   const openTrace = useCallback((messageId: string) => {
-    setTrace((previous) =>
-      previous.open && previous.messageId === messageId
-        ? { open: false, messageId: null }
-        : { open: true, messageId },
-    )
+    const currentLatest = latestAssistantIdRef.current
+    setTrace((previous) => {
+      const activePinned =
+        previous.forLatestId === currentLatest ? previous.messageId : null
+      return previous.open && activePinned === messageId
+        ? { open: false, messageId: null, forLatestId: currentLatest }
+        : { open: true, messageId, forLatestId: currentLatest }
+    })
   }, [])
   const closeTrace = useCallback(
-    () => setTrace({ open: false, messageId: null }),
+    () =>
+      setTrace({
+        open: false,
+        messageId: null,
+        forLatestId: latestAssistantIdRef.current,
+      }),
     [],
   )
   const openMemory = useCallback(() => setMemoryOpen(true), [])
@@ -222,80 +253,61 @@ export function ChatWorkspace() {
     ],
   )
 
-  useEffect(() => {
+  const workspaceCallbacksRef = useRef({
+    openSagJevWarning,
+    refreshSession,
+    showToast,
+  })
+  workspaceCallbacksRef.current = {
+    openSagJevWarning,
+    refreshSession,
+    showToast,
+  }
+  const traceRestoredRef = useRef(false)
+  const subscribeWorkspace = useCallback((listener: () => void) => {
+    void listener
     conversationStore.onJevNotConfigured = () => {
-      openSagJevWarning()
-      void refreshSession()
+      workspaceCallbacksRef.current.openSagJevWarning()
+      void workspaceCallbacksRef.current.refreshSession()
     }
-    conversationStore.onRequestRefused = (message) => showToast(message, "error")
+    conversationStore.onRequestRefused = (message) =>
+      workspaceCallbacksRef.current.showToast(message, "error")
+    if (!traceRestoredRef.current) {
+      traceRestoredRef.current = true
+      void conversationStore.restoreTraceHistories()
+    }
     return () => {
       conversationStore.onJevNotConfigured = undefined
       conversationStore.onRequestRefused = undefined
     }
-  }, [openSagJevWarning, refreshSession, showToast])
-
-  // Replay server-side trace history for runs persisted before this page load.
-  useEffect(() => {
-    void conversationStore.restoreTraceHistories()
   }, [])
+  useSyncExternalStore(subscribeWorkspace, getStaticNull, getStaticNull)
 
-  const { activeThreadId, messages } = useConversation()
-
-  // A pin is a look back at one past answer, not a filter that hides the answer
-  // currently streaming: whenever the newest assistant message changes (a new run
-  // opens, or the thread switches) the panel drops back to the live chain.
-  const latestAssistantId =
-    [...messages].reverse().find((message) => message.role === "assistant")
-      ?.id ?? null
-  useEffect(() => {
-    setTrace((previous) =>
-      previous.messageId ? { ...previous, messageId: null } : previous,
-    )
-  }, [latestAssistantId])
+  const traceMessageId =
+    trace.forLatestId === latestAssistantId ? trace.messageId : null
 
   // Ticket 22 (ATT-01): attachments are SERVER-owned rows of the current
-  // conversation. The list is re-read whenever the conversation changes, so
-  // the chips always show what this session can actually retrieve and cite.
-  useEffect(() => {
-    if (!activeThreadId) {
-      setAttachments([])
-      return
-    }
-    let cancelled = false
-    void listSessionAttachments(activeThreadId)
-      .then((payload) => {
-        if (!cancelled)
-          setAttachments(payload.attachments.map(toChipAttachment))
-      })
-      .catch(() => {
-        if (!cancelled) setAttachments([])
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [activeThreadId])
+  // conversation. Polling runs only while any row is still parsing.
+  const attachmentsQuery = useQuery({
+    queryKey: ["session-attachments", activeThreadId],
+    enabled: Boolean(activeThreadId),
+    queryFn: async () => {
+      const payload = await listSessionAttachments(activeThreadId!)
+      return payload.attachments.map(toChipAttachment)
+    },
+    refetchInterval: (query) =>
+      query.state.data?.some((attachment) => attachment.status === "parsing")
+        ? IMPORT_POLL_MS
+        : false,
+    staleTime: 0,
+    retry: false,
+  })
+  const attachments = activeThreadId ? (attachmentsQuery.data ?? []) : []
 
   const refreshAttachments = useCallback(async () => {
     if (!activeThreadId) return
-    try {
-      const payload = await listSessionAttachments(activeThreadId)
-      setAttachments(payload.attachments.map(toChipAttachment))
-    } catch {
-      // The chips keep their last known state; the server stays the source.
-    }
-  }, [activeThreadId])
-
-  // Binary documents are extracted server-side after the upload returns, so the
-  // chips poll while any row is still parsing — the same cadence as the import
-  // queue. Nothing polls once every attachment settled.
-  const hasParsingAttachment = attachments.some(
-    (attachment) => attachment.status === "parsing",
-  )
-  useEffect(() => {
-    if (!hasParsingAttachment) return
-    const timer = setInterval(() => void refreshAttachments(), IMPORT_POLL_MS)
-    return () => clearInterval(timer)
-  }, [hasParsingAttachment, refreshAttachments])
+    await attachmentsQuery.refetch()
+  }, [activeThreadId, attachmentsQuery])
 
   // Ticket 33 (MEM-01B): the prompt carries ONLY what the user typed —
   // long-term memories are recalled SERVER-side now (owner-scoped, traceable,
@@ -369,7 +381,7 @@ export function ChatWorkspace() {
             isDark={isDark}
             onToggleTheme={toggleTheme}
             traceOpen={trace.open}
-            traceMessageId={trace.messageId}
+            traceMessageId={traceMessageId}
             onCloseTrace={closeTrace}
             attachmentsProps={{
               attachments,

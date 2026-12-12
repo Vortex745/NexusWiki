@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import ArcToast, { type ToastTone } from "./arc/toast/toast"
 
 export interface ToastMessage {
@@ -8,11 +8,9 @@ export interface ToastMessage {
 }
 
 export function Toast({ toast }: { toast: ToastMessage | null }) {
-  const [open, setOpen] = useState(false)
-  useEffect(() => {
-    if (toast) setOpen(true)
-  }, [toast])
+  const [dismissedKey, setDismissedKey] = useState<number | null>(null)
   if (!toast) return null
+  const open = dismissedKey !== toast.key
   return (
     <div className="pointer-events-none fixed inset-x-4 bottom-4 z-100 flex justify-center">
       <div className="pointer-events-auto w-full max-w-md">
@@ -21,7 +19,9 @@ export function Toast({ toast }: { toast: ToastMessage | null }) {
           title={toast.text}
           tone={toast.tone}
           open={open}
-          onOpenChange={setOpen}
+          onOpenChange={(next) => {
+            if (!next) setDismissedKey(toast.key)
+          }}
           duration={2200}
         />
       </div>

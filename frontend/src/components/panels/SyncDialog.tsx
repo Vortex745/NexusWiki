@@ -2,7 +2,8 @@ import { Button as UiButton } from "@/components/ui/Button"
 import { Alert } from "@/components/arc/alert/alert"
 import { Input } from "@/components/arc/input/input"
 import { PanelBody, PanelDialog } from "../ui/Dialog"
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useState } from "react"
+import { useQuery } from "@tanstack/react-query"
 
 import { Select } from "../ui/Controls"
 import {
@@ -40,38 +41,51 @@ export function SyncDialog({
   onClose: () => void
 }) {
   const kbId = knowledgeBase?.id ?? null
-  const [sources, setSources] = useState<SyncDataSourcePayload[]>([])
   const [kind, setKind] = useState<"url" | "sitemap">("url")
   const [uri, setUri] = useState("")
   const [interval, setInterval] = useState<string>("manual")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [lastReport, setLastReport] = useState<SyncRunReportPayload | null>(
     null,
   )
 
-  const refresh = useCallback(() => {
-    if (!kbId) return
-    fetchSyncSources(kbId)
-      .then(setSources)
-      .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "同步源读取失败"),
-      )
-  }, [kbId])
-
-  useEffect(() => {
-    if (!open) return
+  const sessionKey = open ? (kbId ?? "") : "closed"
+  const [lastSessionKey, setLastSessionKey] = useState(sessionKey)
+  if (lastSessionKey !== sessionKey) {
+    setLastSessionKey(sessionKey)
     setUri("")
     setInterval("manual")
-    setError(null)
+    setActionError(null)
     setLastReport(null)
-    refresh()
-  }, [open, kbId, refresh])
+  }
+
+  const sourcesQuery = useQuery({
+    queryKey: ["sync-sources", kbId],
+    enabled: open && Boolean(kbId),
+    queryFn: () => fetchSyncSources(kbId!),
+    staleTime: 0,
+    retry: false,
+  })
+
+  const sources = sourcesQuery.data ?? []
+  const error =
+    actionError ??
+    (sourcesQuery.error
+      ? sourcesQuery.error instanceof Error
+        ? sourcesQuery.error.message
+        : "同步源读取失败"
+      : null)
+
+  const refresh = useCallback(() => {
+    if (!kbId) return
+    void sourcesQuery.refetch()
+  }, [kbId, sourcesQuery])
 
   const create = () => {
     if (!kbId || !uri.trim() || busy) return
     setBusy(true)
-    setError(null)
+    setActionError(null)
     createSyncSource(kbId, {
       kind,
       uri: uri.trim(),
@@ -82,7 +96,7 @@ export function SyncDialog({
         refresh()
       })
       .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "同步源创建失败"),
+        setActionError(err instanceof Error ? err.message : "同步源创建失败"),
       )
       .finally(() => setBusy(false))
   }
@@ -90,14 +104,14 @@ export function SyncDialog({
   const runOnce = (id: string) => {
     if (busy) return
     setBusy(true)
-    setError(null)
+    setActionError(null)
     runSyncSource(id)
       .then((report) => {
         setLastReport(report)
         refresh()
       })
       .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "同步执行失败"),
+        setActionError(err instanceof Error ? err.message : "同步执行失败"),
       )
       .finally(() => setBusy(false))
   }
@@ -110,7 +124,7 @@ export function SyncDialog({
     })
       .then(refresh)
       .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "同步源更新失败"),
+        setActionError(err instanceof Error ? err.message : "同步源更新失败"),
       )
       .finally(() => setBusy(false))
   }
@@ -121,7 +135,7 @@ export function SyncDialog({
     deleteSyncSource(id)
       .then(refresh)
       .catch((err: unknown) =>
-        setError(err instanceof Error ? err.message : "同步源删除失败"),
+        setActionError(err instanceof Error ? err.message : "同步源删除失败"),
       )
       .finally(() => setBusy(false))
   }

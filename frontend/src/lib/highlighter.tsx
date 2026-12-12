@@ -116,6 +116,60 @@ export async function loadHighlighter(language: string) {
   }
 }
 
+export type LanguageHighlighter = NonNullable<
+  Awaited<ReturnType<typeof loadHighlighter>>
+>
+
+const resolvedHighlighters = new Map<string, LanguageHighlighter | null>()
+const inflightHighlighters = new Map<string, Promise<LanguageHighlighter | null>>()
+const highlighterListeners = new Map<string, Set<() => void>>()
+
+function notifyHighlighterListeners(lang: string) {
+  const listeners = highlighterListeners.get(lang)
+  if (!listeners) return
+  for (const listener of listeners) listener()
+}
+
+export function getHighlighterSnapshot(language: string): LanguageHighlighter | null {
+  const lang = getLanguage(language)
+  if (!lang) return null
+  return resolvedHighlighters.get(lang) ?? null
+}
+
+export function subscribeHighlighter(language: string, listener: () => void): () => void {
+  const lang = getLanguage(language)
+  if (!lang) return () => {}
+
+  let listeners = highlighterListeners.get(lang)
+  if (!listeners) {
+    listeners = new Set()
+    highlighterListeners.set(lang, listeners)
+  }
+  listeners.add(listener)
+
+  if (!resolvedHighlighters.has(lang) && !inflightHighlighters.has(lang)) {
+    const pending = loadHighlighter(lang)
+      .then((loaded) => {
+        resolvedHighlighters.set(lang, loaded)
+        inflightHighlighters.delete(lang)
+        notifyHighlighterListeners(lang)
+        return loaded
+      })
+      .catch(() => {
+        inflightHighlighters.delete(lang)
+        return null
+      })
+    inflightHighlighters.set(lang, pending)
+  }
+
+  return () => {
+    listeners?.delete(listener)
+    if (listeners && listeners.size === 0) {
+      highlighterListeners.delete(lang)
+    }
+  }
+}
+
 // Returns one React node per line, or null for a language that is not listed.
 export async function highlightCode(code: string, language: string) {
   const highlighter = await loadHighlighter(language)

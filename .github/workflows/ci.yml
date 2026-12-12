@@ -1,9 +1,27 @@
 name: CI
 
+# Workflow-level paths-ignore is safe only while Build and typecheck is not a
+# required status check. If it is ever made required in branch protection or
+# rulesets, move filtering to a job-level detector plus an always-running
+# fail-closed verdict job so skipped runs never strand PRs in Pending.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - '.env.example'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'docker-compose*.yml'
+      - 'docker/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - '.env.example'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'docker-compose*.yml'
+      - 'docker/**'
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -41,6 +59,9 @@ jobs:
       - name: Lint backend and agent
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run lint
+      - name: Check frontend (ban useEffect)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run lint:web
       - name: Build backend and typecheck frontend
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         shell: bash

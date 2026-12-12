@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { BookOpen, Bot, Lightbulb, ScrollText, Settings } from "./ui/icons"
 import { openProjectLog, type ProjectLogStream } from "../lib/api"
 import {
@@ -70,8 +70,16 @@ function ShellFrame({
       )
     }
   }
-  const [sources, setSources] = useState<EvidenceTarget | null>(null)
-  useEffect(() => setSources(null), [traceOpen, traceMessageId, activeThreadId])
+  const scopeKey = `${traceOpen ? "1" : "0"}:${traceMessageId ?? ""}:${activeThreadId ?? ""}`
+  const [scopedSources, setScopedSources] = useState<{
+    scope: string
+    target: EvidenceTarget | null
+  }>({ scope: scopeKey, target: null })
+  const sources = scopedSources.scope === scopeKey ? scopedSources.target : null
+  const setSources = useCallback(
+    (target: EvidenceTarget | null) => setScopedSources({ scope: scopeKey, target }),
+    [scopeKey],
+  )
   return (
     <EvidenceContext.Provider value={setSources}>
       <Sidebar

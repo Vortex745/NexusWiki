@@ -73,7 +73,7 @@ function paddingBlockStart(element: Element | null) {
 
 type ScrollerApi = {
   setRootElement: (element: HTMLDivElement | null) => void
-  setViewportElement: (element: HTMLDivElement | null) => void
+  setViewportElement: (element: HTMLDivElement | null) => (() => void) | void
   setContentElement: (element: HTMLDivElement | null) => void
   setSpacerElement: (element: HTMLDivElement | null) => void
   scrollToEnd: (options?: { behavior?: ScrollBehavior }) => boolean
@@ -335,6 +335,9 @@ export function MessageScrollerProvider({
     scheduleCommit()
   }, [reanchor, scheduleCommit, scrollToEnd])
 
+  const handleViewportResizeRef = React.useRef(handleViewportResize)
+  handleViewportResizeRef.current = handleViewportResize
+
   const setRootElement = React.useCallback((element: HTMLDivElement | null) => {
     rootRef.current = element
   }, [])
@@ -342,6 +345,25 @@ export function MessageScrollerProvider({
   const setViewportElement = React.useCallback((element: HTMLDivElement | null) => {
     viewportRef.current = element
     lastScrollTop.current = element?.scrollTop ?? 0
+    if (!element) return
+    let frame = 0
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(() => {
+            window.cancelAnimationFrame(frame)
+            frame = window.requestAnimationFrame(() => handleViewportResizeRef.current())
+          })
+    observer?.observe(element)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      observer?.disconnect()
+      if (autoscrollingTimeout.current !== null) {
+        window.clearTimeout(autoscrollingTimeout.current)
+        autoscrollingTimeout.current = null
+      }
+      if (viewportRef.current === element) viewportRef.current = null
+    }
   }, [])
 
   const setContentElement = React.useCallback((element: HTMLDivElement | null) => {
@@ -373,30 +395,6 @@ export function MessageScrollerProvider({
     observer.observe(content, { childList: true, subtree: false })
     return () => observer.disconnect()
   }, [handleContentChange])
-
-  React.useEffect(() => {
-    const viewport = viewportRef.current
-    if (!viewport || typeof ResizeObserver === "undefined") return
-    let frame = 0
-    const observer = new ResizeObserver(() => {
-      window.cancelAnimationFrame(frame)
-      frame = window.requestAnimationFrame(handleViewportResize)
-    })
-    observer.observe(viewport)
-    return () => {
-      window.cancelAnimationFrame(frame)
-      observer.disconnect()
-    }
-  }, [handleViewportResize])
-
-  React.useEffect(() => {
-    return () => {
-      if (autoscrollingTimeout.current !== null) {
-        window.clearTimeout(autoscrollingTimeout.current)
-        autoscrollingTimeout.current = null
-      }
-    }
-  }, [])
 
   const registerItem = React.useCallback((element: HTMLElement | null) => {
     if (!element) return
@@ -467,9 +465,7 @@ export function MessageScrollerViewport({
   const api = useScroller()
   const pending = usePendingDefault()
   const ref = React.useCallback(
-    (element: HTMLDivElement | null) => {
-      api.setViewportElement(element)
-    },
+    (element: HTMLDivElement | null) => api.setViewportElement(element),
     [api],
   )
   return (

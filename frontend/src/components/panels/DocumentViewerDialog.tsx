@@ -11,7 +11,8 @@ import { PanelDialog } from "../ui/Dialog"
 import { InlineMessage } from "../ui/containers"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "../arc/tabs/tabs"
 import { BookOpen, ChevronRight, FileText } from "../ui/icons"
-import { useEffect, useMemo, useState, type ComponentPropsWithoutRef } from "react"
+import { useMemo, useState, type ComponentPropsWithoutRef } from "react"
+import { useQuery } from "@tanstack/react-query"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
 
@@ -20,8 +21,6 @@ import {
   fetchDocumentChunk,
   fetchDocumentDetail,
   fetchDocumentPreview,
-  type DocumentChunkPayload,
-  type DocumentDetailPayload,
   type DocumentPreviewPayload,
   type DocumentSectionPayload,
 } from "../../lib/api"
@@ -173,22 +172,97 @@ export function DocumentViewerDialog({
   target: DocumentViewTarget | null
   onClose: () => void
 }) {
-  const [detail, setDetail] = useState<DocumentDetailPayload | null>(null)
-  const [preview, setPreview] = useState<DocumentPreviewPayload | null>(null)
-  const [chunk, setChunk] = useState<DocumentChunkPayload | null>(null)
-  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error">(
-    "idle",
-  )
-  const [error, setError] = useState<string | null>(null)
+  const targetKey =
+    open && target ? `${target.documentId}:${target.chunkId ?? ""}` : "closed"
+  const [prevTargetKey, setPrevTargetKey] = useState(targetKey)
   // The chunk request carries its own document id, so a reopen with a new
   // target never fires a stale cross-document fetch.
   const [chunkTarget, setChunkTarget] = useState<{
     docId: string
     chunkId: string
-  } | null>(null)
-  const [chunkError, setChunkError] = useState<string | null>(null)
+  } | null>(() =>
+    open && target?.chunkId
+      ? { docId: target.documentId, chunkId: target.chunkId }
+      : null,
+  )
   const [view, setView] = useState<"text" | "sections">("text")
   const [sectionQuery, setSectionQuery] = useState("")
+
+  if (prevTargetKey !== targetKey) {
+    setPrevTargetKey(targetKey)
+    setView("text")
+    setSectionQuery("")
+    setChunkTarget(
+      open && target?.chunkId
+        ? { docId: target.documentId, chunkId: target.chunkId }
+        : null,
+    )
+  }
+
+  const documentQuery = useQuery({
+    queryKey: ["document-viewer", target?.documentId ?? null],
+    enabled: open && Boolean(target),
+    staleTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const documentId = target!.documentId
+      const [detailPayload, previewPayload] = await Promise.all([
+        fetchDocumentDetail(documentId),
+        fetchDocumentPreview(documentId).catch((err: unknown) => {
+          // A failed preview must not hide the metadata — render it as the
+          // "unavailable" report.
+          return {
+            available: false,
+            reason: err instanceof Error ? err.message : String(err),
+          } satisfies DocumentPreviewPayload
+        }),
+      ])
+      return { detail: detailPayload, preview: previewPayload }
+    },
+  })
+
+  const detail = documentQuery.data?.detail ?? null
+  const preview = documentQuery.data?.preview ?? null
+  const status: "idle" | "loading" | "ready" | "error" =
+    !open || !target
+      ? "idle"
+      : documentQuery.isPending ||
+          (documentQuery.isFetching && !documentQuery.data)
+        ? "loading"
+        : documentQuery.isError
+          ? "error"
+          : "ready"
+  const error = documentQuery.error
+    ? documentQuery.error instanceof Error
+      ? documentQuery.error.message
+      : String(documentQuery.error)
+    : null
+
+  const activeChunkTarget =
+    open && chunkTarget && chunkTarget.docId === target?.documentId
+      ? chunkTarget
+      : null
+
+  // The cited chunk loads separately so neighbors can be switched freely.
+  const chunkQuery = useQuery({
+    queryKey: [
+      "document-chunk",
+      activeChunkTarget?.docId ?? null,
+      activeChunkTarget?.chunkId ?? null,
+    ],
+    enabled: Boolean(activeChunkTarget),
+    staleTime: 0,
+    retry: false,
+    queryFn: () =>
+      fetchDocumentChunk(activeChunkTarget!.docId, activeChunkTarget!.chunkId),
+  })
+  const chunk = activeChunkTarget ? (chunkQuery.data ?? null) : null
+  const chunkError = chunkQuery.error
+    ? chunkQuery.error instanceof Error
+      ? chunkQuery.error.message
+      : String(chunkQuery.error)
+    : null
+
   const query = sectionQuery.trim().toLocaleLowerCase()
   const sections = useMemo(
     () =>
@@ -202,69 +276,6 @@ export function DocumentViewerDialog({
       ),
     [detail, query],
   )
-
-  useEffect(() => {
-    if (!open || !target) return
-    let discarded = false
-    setStatus("loading")
-    setDetail(null)
-    setPreview(null)
-    setView("text")
-    setSectionQuery("")
-    setError(null)
-    setChunk(null)
-    setChunkError(null)
-    setChunkTarget(
-      target.chunkId
-        ? { docId: target.documentId, chunkId: target.chunkId }
-        : null,
-    )
-    Promise.all([
-      fetchDocumentDetail(target.documentId),
-      fetchDocumentPreview(target.documentId).catch((err: unknown) => {
-        // A failed preview must not hide the metadata — render it as the
-        // "unavailable" report.
-        return {
-          available: false,
-          reason: err instanceof Error ? err.message : String(err),
-        } satisfies DocumentPreviewPayload
-      }),
-    ])
-      .then(([detailPayload, previewPayload]) => {
-        if (discarded) return
-        setDetail(detailPayload)
-        setPreview(previewPayload)
-        setStatus("ready")
-      })
-      .catch((err: unknown) => {
-        if (discarded) return
-        setError(err instanceof Error ? err.message : String(err))
-        setStatus("error")
-      })
-    return () => {
-      discarded = true
-    }
-  }, [open, target])
-
-  // The cited chunk loads separately so neighbors can be switched freely.
-  useEffect(() => {
-    if (!open || !chunkTarget || chunkTarget.docId !== target?.documentId)
-      return
-    let discarded = false
-    setChunk(null)
-    setChunkError(null)
-    fetchDocumentChunk(chunkTarget.docId, chunkTarget.chunkId)
-      .then((payload) => {
-        if (!discarded) setChunk(payload)
-      })
-      .catch((err: unknown) => {
-        if (!discarded)
-          setChunkError(err instanceof Error ? err.message : String(err))
-      })
-    return () => {
-      discarded = true
-    }
-  }, [open, target, chunkTarget])
 
   const document = detail?.document
   const location = chunk
@@ -342,7 +353,7 @@ export function DocumentViewerDialog({
               className="scrollbar-hidden min-h-0 flex-1 overflow-y-auto overscroll-contain px-8 py-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand max-md:px-5 max-md:py-5"
             >
               <div className="mx-auto max-w-[68ch]">
-                {chunkTarget ? (
+                {activeChunkTarget ? (
                   <section
                     aria-label="引用段落"
                     className="mb-7 border-b border-line pb-6"
