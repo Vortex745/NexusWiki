@@ -3,6 +3,7 @@ import { createPinoLogger, type LogFormat } from "./pino_logger"
 import { BackpressureSink, type LogDestination, type LogSink } from "./sink"
 import { RotatingFileDestination, resolveLogDir } from "./file_destination"
 import { TeeLogger } from "./tee_logger"
+import { OtelLogs, resolveOtelLogsConfig, type LogStream, type OtelLogExporter } from "./otel_logger"
 
 /**
  * LO-03: the composition root for runtime logging.
@@ -67,13 +68,13 @@ export function parseLogFileSetting(raw: string | undefined): LogFileSetting {
 }
 
 export interface ProcessLoggers {
-  /** JSON stdout plus the system text file. */
+  /** stdout JSON plus every other enabled system delivery: the daily file and OTel. */
   system: Logger
-  /** System text file only — the console mirror uses this to avoid duplicating stdout. */
+  /** Everything `system` delivers except stdout. The console mirror writes here so `console.*` never reaches stdout twice. */
   systemFile: Logger
-  /** Agent run metadata file only; silent when files are disabled. */
+  /** Agent run metadata through every enabled delivery: the daily file and OTel. */
   agent: Logger
-  /** Flush both logs, close the file streams, then refuse further records. */
+  /** Flush both logs, close the file streams and the OTel delivery, then refuse further records. */
   close(): Promise<void>
 }
 
@@ -89,6 +90,10 @@ export interface ProcessLoggerOptions {
   onFileFailure?: (error: unknown) => void
   /** Retention window in days, today included (default 7). */
   retentionDays?: number
+  /** Test seam: receives the OTel log records when `OTEL_LOGS_ENABLED` is on. */
+  otelExporter?: OtelLogExporter
+  /** Test seam: the first failed OTel export. The default writes one line to stderr. */
+  onOtelFailure?: (records: number, reason: string) => void
 }
 
 export function createProcessLoggers(
@@ -129,12 +134,40 @@ export function createProcessLoggers(
     "json",
   )
 
+  const otelConfig = resolveOtelLogsConfig(env)
+  if (!otelConfig.enabled && otelConfig.warning) {
+    void stdout.warn("otel_logs.disabled", { reason: otelConfig.warning })
+  }
+  const otel = otelConfig.enabled
+    ? new OtelLogs(otelConfig, {
+        ...(closeTimeoutMs !== undefined ? { closeTimeoutMs } : {}),
+        ...(options.otelExporter !== undefined ? { exporter: options.otelExporter } : {}),
+        ...(options.onOtelFailure !== undefined ? { onFirstFailure: options.onOtelFailure } : {}),
+      })
+    : undefined
+  const buildOtel = otel
+    ? (stream: LogStream): Logger => {
+        const counters = new LogCounters()
+        return build(counters, otel.destination(stream, counters), "json")
+      }
+    : undefined
+
   if (parseLogFileSetting(env.LOG_FILE) === "off") {
+    const otelSystem = buildOtel?.("system")
+    const system = otelSystem ? new TeeLogger([stdout, otelSystem]) : stdout
+    const agent = buildOtel?.("agent") ?? new SilentLogger()
+    let closePromise: Promise<void> | undefined
     return {
-      system: stdout,
-      systemFile: new SilentLogger(),
-      agent: new SilentLogger(),
-      close: () => stdout.close(),
+      system,
+      systemFile: otelSystem ?? new SilentLogger(),
+      agent,
+      close: () => {
+        closePromise ??= (async () => {
+          await Promise.allSettled([system.close(), agent.close()])
+          await otel?.close()
+        })()
+        return closePromise
+      },
     }
   }
 
@@ -154,9 +187,13 @@ export function createProcessLoggers(
     return build(counters, destination, "weknora")
   }
 
-  const systemFile = buildFile("system")
+  const otelSystem = buildOtel?.("system")
+  const systemText = buildFile("system")
+  const systemFile = otelSystem ? new TeeLogger([systemText, otelSystem]) : systemText
   const system = new TeeLogger([stdout, systemFile])
-  const agent = buildFile("agent")
+  const otelAgent = buildOtel?.("agent")
+  const agentText = buildFile("agent")
+  const agent = otelAgent ? new TeeLogger([agentText, otelAgent]) : agentText
   let closePromise: Promise<void> | undefined
   return {
     system,
@@ -166,7 +203,10 @@ export function createProcessLoggers(
       closePromise ??= (async () => {
         // Flush the sinks first, then close the file handles behind them.
         await Promise.allSettled([system.close(), agent.close()])
-        await Promise.allSettled(files.map(async (destination) => destination.close()))
+        await Promise.allSettled([
+          ...files.map(async (destination) => destination.close()),
+          otel?.close(),
+        ])
       })()
       return closePromise
     },

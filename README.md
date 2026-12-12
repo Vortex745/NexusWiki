@@ -26,7 +26,7 @@ NexusWiki 是一个基于大模型的 RAG 知识助手平台。它将 **向量�
 | 检索 | 向量 · BM25 · RRF 融合排序 · Rerank · PageIndex · SAG（可选，基于 Jev 协议模型） |
 | 存储 | Elasticsearch · Neo4j · SQLite · Drizzle（认证表）· Better Auth |
 | 文档解析 | WeKnora DocReader · PyMuPDF · MarkItDown · 火山引擎 OCR（可选） |
-| 可观测 | OpenTelemetry · Langfuse（可选）· Pino |
+| 可观测 | OpenTelemetry · Langfuse（可选）· Loki + Grafana 日志检索（可选）· Pino |
 | 部署 | Docker Compose · Nginx |
 
 ## 快速开始
@@ -76,7 +76,7 @@ docker compose up -d --build
 
 等待启动完成后，浏览器打开 **http://localhost:8080**。启用本地登录后，使用配置的管理员账号登录；其他用户可在登录页面注册。
 
-> 💡 Langfuse 默认不启动。需要追踪时，可执行 `docker compose --profile observability up -d`，填写匹配的 Langfuse 项目密钥并设置 `TRACING_ENABLED=1`。修改 `.env` 后，执行 `docker compose up -d --force-recreate app` 重新注入配置。
+> 💡 Langfuse 默认不启动。需要追踪时，可执行 `docker compose --profile observability up -d`，填写匹配的 Langfuse 项目密钥并设置 `TRACING_ENABLED=1`。日志检索也在这个 profile 里：Grafana 位于 `http://127.0.0.1:3002`，设置 `OTEL_LOGS_ENABLED=1` 后应用把运行日志导出到 Loki。修改 `.env` 后，执行 `docker compose up -d --force-recreate app` 重新注入配置。
 
 <details>
 <summary>数据持久化与部署说明</summary>
@@ -84,9 +84,9 @@ docker compose up -d --build
 - SQLite、附件、图片、本地登录签名密钥与页面保存的模型配置保存在 `app-data` 卷，应用日志保存在 `app-logs` 卷。ES、Neo4j 和可观测存储使用各自的数据卷。
 - 页面保存的模型配置写入数据卷内的 `model-settings.env`，重启后优先于初始 `.env` 中的同名配置。已有保存值时，可在页面修改；本机 `.env` 不会随页面保存而改变。
 - `MASTRA_RUNTIME_MODE=default` 保留发布门禁，需将真实通过的 V2 发布凭据放到 `.release-artifacts/promotion.json`。凭据以只读方式挂载，缺失或无效时应用拒绝启动。
-- 核心服务内存上限合计约 7.125 GiB，属于上限而非预留；可选 Langfuse 栈会增加资源消耗。应用后端以非 root 用户运行，Nginx 提供静态文件与 API 代理，并关闭 SSE 缓冲。
+- 核心服务内存上限合计约 7.125 GiB，属于上限而非预留；可选观测栈（Langfuse、Loki、Grafana）会增加资源消耗，其中 Loki 上限 512 MiB，Grafana 上限 256 MiB。应用后端以非 root 用户运行，Nginx 提供静态文件与 API 代理，并关闭 SSE 缓冲。
 - Web、API 和基础设施端口默认只绑定本机。需要其他机器访问时，设置 `WEB_BIND_ADDRESS=0.0.0.0`，并配置 HTTPS 与登录凭据。可观测栈默认账号用于本机演示。
-- 宿主端口可通过 `.env` 的 `WEB_PORT`、`API_HOST_PORT`、`ES_HOST_PORT`、`NEO4J_HTTP_HOST_PORT`、`NEO4J_BOLT_HOST_PORT` 等变量调整。Langfuse 端口变更时，同时调整浏览器访问地址 `LANGFUSE_PUBLIC_URL` 和 `LANGFUSE_MEDIA_PUBLIC_URL`；外部 Langfuse 使用 `DOCKER_LANGFUSE_BASE_URL`。
+- 宿主端口可通过 `.env` 的 `WEB_PORT`、`API_HOST_PORT`、`ES_HOST_PORT`、`NEO4J_HTTP_HOST_PORT`、`NEO4J_BOLT_HOST_PORT`、`LOKI_HOST_PORT`、`GRAFANA_HOST_PORT` 等变量调整。Langfuse 端口变更时，同时调整浏览器访问地址 `LANGFUSE_PUBLIC_URL` 和 `LANGFUSE_MEDIA_PUBLIC_URL`；外部 Langfuse 使用 `DOCKER_LANGFUSE_BASE_URL`。
 
 ```bash
 # 查看应用日志
@@ -129,7 +129,7 @@ npm run dev:web
 
 前端端口被占用时，Vite 会选择其他端口，以终端输出为准。运行 `npm run build` 构建后端，`npm run build:web` 构建前端。
 
-`GET /api/status` 提供服务与模型诊断，会探测外部依赖。运行日志默认输出单行 JSON，并在 `logs/` 写入按天轮转的 `system-YYYY-MM-DD.log` 和 `agent-YYYY-MM-DD.log`，保留最近 7 个自然日。设置 `LOG_FILE=off` 仅保留标准输出，`LOG_LEVEL=off` 关闭日志。
+`GET /api/status` 提供服务与模型诊断，会探测外部依赖。运行日志默认输出单行 JSON，并在 `logs/` 写入按天轮转的 `system-YYYY-MM-DD.log` 和 `agent-YYYY-MM-DD.log`，保留最近 7 个自然日。设置 `LOG_FILE=off` 仅保留标准输出，`LOG_LEVEL=off` 关闭日志。设置 `OTEL_LOGS_ENABLED=1` 和 `OTEL_LOGS_ENDPOINT` 后，同样的记录还会导出到 Loki（默认关闭），可在 Grafana 里按 `traceId` 或 `requestId` 检索。
 
 </details>
 
