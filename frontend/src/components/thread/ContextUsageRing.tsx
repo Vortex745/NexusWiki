@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react"
+import { useRef } from "react"
+import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { useReducedMotion } from "motion/react"
 
 import { useConversation } from "../../conversation/useConversation"
-import { fetchContextUsage, type ContextUsagePayload } from "../../lib/api"
+import { fetchContextUsage } from "../../lib/api"
 import { cn } from "../../lib/cn"
 
 const SIZE = 16
@@ -15,52 +16,47 @@ const POLL_LIMIT_MS = 60_000
 /**
  * Conversation-context meter (2026-10-31).
  *
- * `usedTokens` is the session footprint since the last fold into long-term
- * memory — NOT the literal prompt size (the runtime only ever sends the
- * rolling summary plus six validated pairs). Reaching the budget folds the
- * session into the account profile and drops the gauge back to the summary.
- *
  * Only the latest assistant answer renders this; it refreshes on thread
  * switch and after each run settles, and polls while a fold is in flight.
  */
 export function ContextUsageRing() {
   const { activeThreadId, isRunning } = useConversation()
   const reduce = useReducedMotion()
-  const [usage, setUsage] = useState<ContextUsagePayload | null>(null)
-
-  useEffect(() => {
-    if (!activeThreadId || isRunning) return
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let retriedAfterFull = false
-    const deadline = Date.now() + POLL_LIMIT_MS
-
-    const load = async () => {
-      let next: ContextUsagePayload | null = null
-      try {
-        next = await fetchContextUsage(activeThreadId)
-      } catch {
-        // The meter is advisory: a failed read never affects chat.
-        return
-      }
-      if (cancelled || !next) return
-      setUsage(next)
-      if (next.compacting && Date.now() < deadline) {
-        timer = setTimeout(() => void load(), POLL_MS)
-      } else if (!retriedAfterFull && next.percent >= 100) {
-        // The fold starts before the response closes, but one delayed read
-        // absorbs the race where this first fetch won anyway.
-        retriedAfterFull = true
-        timer = setTimeout(() => void load(), 800)
-      }
+  const cycleKey = `${activeThreadId ?? ""}:${isRunning ? "1" : "0"}`
+  const pollStateRef = useRef({
+    key: cycleKey,
+    deadline: Date.now() + POLL_LIMIT_MS,
+    retriedAfterFull: false,
+  })
+  if (pollStateRef.current.key !== cycleKey) {
+    pollStateRef.current = {
+      key: cycleKey,
+      deadline: Date.now() + POLL_LIMIT_MS,
+      retriedAfterFull: false,
     }
-    void load()
-    return () => {
-      cancelled = true
-      if (timer) clearTimeout(timer)
-    }
-  }, [activeThreadId, isRunning])
+  }
 
+  const usageQuery = useQuery({
+    queryKey: ["context-usage", activeThreadId],
+    enabled: Boolean(activeThreadId) && !isRunning,
+    queryFn: () => fetchContextUsage(activeThreadId!),
+    placeholderData: keepPreviousData,
+    staleTime: 0,
+    retry: false,
+    refetchInterval: (query) => {
+      const next = query.state.data
+      if (!next) return false
+      const state = pollStateRef.current
+      if (next.compacting && Date.now() < state.deadline) return POLL_MS
+      if (!state.retriedAfterFull && next.percent >= 100) {
+        state.retriedAfterFull = true
+        return 800
+      }
+      return false
+    },
+  })
+
+  const usage = usageQuery.data ?? null
   if (!usage) return null
 
   const warning = usage.percent >= 90

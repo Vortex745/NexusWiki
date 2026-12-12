@@ -2,7 +2,7 @@ import { Button as UiButton } from "@/components/ui/Button"
 import { SearchField } from "../arc/search-field/search-field"
 import { Alert } from "@/components/arc/alert/alert"
 import { PanelBody, PanelDialog } from "../ui/Dialog"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 
 import {
   fetchGraphEntities,
@@ -45,15 +45,19 @@ export function GraphBrowseDialog({
   const [relationsTruncated, setRelationsTruncated] = useState(false)
 
   // A different base (or a reopened dialog) resets the browse state.
-  useEffect(() => {
-    if (!open) return
+  const sessionKey = open ? (knowledgeBase?.id ?? "") : "closed"
+  const [lastSessionKey, setLastSessionKey] = useState(sessionKey)
+  if (lastSessionKey !== sessionKey) {
+    setLastSessionKey(sessionKey)
     setQuery("")
     setEntities([])
     setTruncated(false)
+    setLoading("idle")
     setSelected(null)
     setRelations([])
+    setRelationsTruncated(false)
     setError(null)
-  }, [open, knowledgeBase?.id])
+  }
 
   const loadEntities = (search: string, offset: number) => {
     if (!knowledgeBase) return

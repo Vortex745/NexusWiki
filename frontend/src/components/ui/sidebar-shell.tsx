@@ -39,6 +39,7 @@ function SidebarProvider({
   className,
   style,
   children,
+  ref,
   ...props
 }: React.ComponentProps<"div"> & {
   defaultOpen?: boolean
@@ -65,19 +66,36 @@ function SidebarProvider({
     return isMobile ? setOpenMobile((value) => !value) : setOpen((value) => !value)
   }, [isMobile, setOpen])
 
-  React.useEffect(() => {
+  const toggleSidebarRef = React.useRef(toggleSidebar)
+  toggleSidebarRef.current = toggleSidebar
+  const forwardedRef = React.useRef(ref)
+  forwardedRef.current = ref
+
+  const wrapperRef = React.useCallback((node: HTMLDivElement | null) => {
+    const outer = forwardedRef.current
+    const outerCleanup =
+      typeof outer === "function"
+        ? outer(node)
+        : outer
+          ? ((outer.current = node), undefined)
+          : undefined
+    if (!node) return outerCleanup
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
         event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
         (event.metaKey || event.ctrlKey)
       ) {
         event.preventDefault()
-        toggleSidebar()
+        toggleSidebarRef.current()
       }
     }
     window.addEventListener("keydown", handleKeyDown)
-    return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [toggleSidebar])
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown)
+      if (typeof outerCleanup === "function") outerCleanup()
+      else if (outer && typeof outer !== "function") outer.current = null
+    }
+  }, [])
 
   const state = open ? "expanded" : "collapsed"
 
@@ -97,6 +115,7 @@ function SidebarProvider({
   return (
     <SidebarContext.Provider value={contextValue}>
       <div
+        ref={wrapperRef}
         data-slot="sidebar-wrapper"
         style={
           {

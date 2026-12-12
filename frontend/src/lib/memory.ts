@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 
 import {
   fetchMemoryProfile,
@@ -25,6 +26,19 @@ const EMPTY_PROFILE: MemoryProfileView = {
 }
 
 const LEGACY_STORAGE_KEY = "kefu_rag_memories"
+const MEMORY_PROFILE_QUERY_KEY = ["memory-profile"] as const
+
+let legacyPurged = false
+
+function purgeLegacyMemoryStorage() {
+  if (legacyPurged || typeof localStorage === "undefined") return
+  legacyPurged = true
+  try {
+    localStorage.removeItem(LEGACY_STORAGE_KEY)
+  } catch {
+    // Storage may be blocked; nothing depends on it anymore.
+  }
+}
 
 function fromServer(profile: ServerMemoryProfile): MemoryProfileView {
   return {
@@ -47,44 +61,41 @@ export function formatMemoryUpdatedAt(isoString?: string | null): string {
 }
 
 export function useMemoryProfile() {
-  const [profile, setProfile] = useState<MemoryProfileView>(EMPTY_PROFILE)
-  const [loaded, setLoaded] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const queryClient = useQueryClient()
+  const profileQuery = useQuery({
+    queryKey: MEMORY_PROFILE_QUERY_KEY,
+    queryFn: async () => {
+      purgeLegacyMemoryStorage()
+      const server = await fetchMemoryProfile()
+      return fromServer(server)
+    },
+    staleTime: 0,
+    retry: false,
+  })
 
   const refresh = useCallback(async () => {
-    try {
-      const server = await fetchMemoryProfile()
-      setProfile(fromServer(server))
-      setFailed(false)
-    } catch {
-      // Keep the last known state; the server stays the source.
-      setFailed(true)
-    } finally {
-      setLoaded(true)
-    }
-  }, [])
+    await queryClient.refetchQueries({ queryKey: MEMORY_PROFILE_QUERY_KEY })
+  }, [queryClient])
 
-  useEffect(() => {
-    // One-time purge of the browser-owned copy this feature replaced.
-    try {
-      localStorage.removeItem(LEGACY_STORAGE_KEY)
-    } catch {
-      // Storage may be blocked; nothing depends on it anymore.
-    }
-    void refresh()
-  }, [refresh])
-
-  const save = useCallback(async (sections: Partial<MemorySections>) => {
-    const updated = await saveMemoryProfile(sections)
-    setProfile(fromServer(updated))
-    setFailed(false)
-  }, [])
+  const save = useCallback(
+    async (sections: Partial<MemorySections>) => {
+      const updated = await saveMemoryProfile(sections)
+      queryClient.setQueryData(MEMORY_PROFILE_QUERY_KEY, fromServer(updated))
+    },
+    [queryClient],
+  )
 
   const reset = useCallback(async () => {
     await resetMemoryProfile()
-    setProfile(EMPTY_PROFILE)
-    setFailed(false)
-  }, [])
+    queryClient.setQueryData(MEMORY_PROFILE_QUERY_KEY, EMPTY_PROFILE)
+  }, [queryClient])
 
-  return { profile, loaded, failed, refresh, save, reset }
+  return {
+    profile: profileQuery.data ?? EMPTY_PROFILE,
+    loaded: !profileQuery.isPending,
+    failed: profileQuery.isError,
+    refresh,
+    save,
+    reset,
+  }
 }

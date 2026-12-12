@@ -13,7 +13,8 @@ import {
   RefreshCw,
   Settings,
 } from "../ui/icons"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 
 import {
   discoverModelProfileModels,
@@ -57,7 +58,6 @@ const KIND_ICON: Record<ModelProfilePayload["kind"], typeof Bot> = {
 
 function ProfileCard({
   profile,
-  initialConfig,
   busy,
   testing,
   result,
@@ -66,7 +66,6 @@ function ProfileCard({
   onSaved,
 }: {
   profile: ModelProfilePayload
-  initialConfig: ModelProfileConfigView | null
   busy: boolean
   testing: boolean
   result: ModelProfileTestResult | null
@@ -111,7 +110,6 @@ function ProfileCard({
       details={
         <ProfileConfigForm
           profile={profile}
-          initialConfig={initialConfig}
           onSaved={onSaved}
         />
       }
@@ -189,24 +187,28 @@ function TestResultLine({
  */
 function ProfileConfigForm({
   profile,
-  initialConfig,
   onSaved,
 }: {
   profile: ModelProfilePayload
-  initialConfig: ModelProfileConfigView | null
   onSaved: (config: ModelProfileConfigView) => void
 }) {
-  const [view, setView] = useState<ModelProfileConfigView | null>(
-    initialConfig,
+  const queryClient = useQueryClient()
+  const configQuery = useQuery({
+    queryKey: ["model-profile-config", profile.id],
+    queryFn: () => fetchModelProfileConfig(profile.id),
+    staleTime: 15_000,
+    retry: false,
+  })
+  const [seededConfig, setSeededConfig] = useState<ModelProfileConfigView | null>(
+    configQuery.data ?? null,
   )
-  const [baseUrl, setBaseUrl] = useState(initialConfig?.baseUrl ?? "")
-  const [model, setModel] = useState(initialConfig?.model ?? "")
+  const [baseUrl, setBaseUrl] = useState(configQuery.data?.baseUrl ?? "")
+  const [model, setModel] = useState(configQuery.data?.model ?? "")
   const [dimensions, setDimensions] = useState(
-    initialConfig?.dimensions ? String(initialConfig.dimensions) : "",
+    configQuery.data?.dimensions ? String(configQuery.data.dimensions) : "",
   )
   const [apiKey, setApiKey] = useState("")
   const [detected, setDetected] = useState<string[]>([])
-  const [loading, setLoading] = useState(initialConfig === null)
   const [busy, setBusy] = useState<"detect" | "save" | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -219,42 +221,32 @@ function ProfileConfigForm({
   const typesafe = profile.kind === "typesafe"
   const rerank = profile.kind === "rerank"
 
+  if (configQuery.data && seededConfig === null) {
+    setSeededConfig(configQuery.data)
+    setBaseUrl(configQuery.data.baseUrl)
+    setModel(configQuery.data.model)
+    setDimensions(
+      configQuery.data.dimensions ? String(configQuery.data.dimensions) : "",
+    )
+    setDetected([])
+  }
+
+  const view = seededConfig ?? configQuery.data ?? null
+  const loading = configQuery.isPending
+  const loadError = configQuery.error
+    ? configQuery.error instanceof Error
+      ? configQuery.error.message
+      : "配置读取失败"
+    : null
+  const activeError = error ?? loadError
+
   // A tall error (wrapped hint) scrolls inside the fixed frame; keep its last
   // line visible instead of leaving it below the fold.
-  useEffect(() => {
-    if (!error) return
-    const node = scrollRef.current
-    if (node) node.scrollTop = node.scrollHeight
-  }, [error])
-
-  useEffect(() => {
-    // Prefetched when the dialog opened: render the form on the first frame so
-    // the quick look never resizes mid-morph.
-    if (initialConfig) return
-    let cancelled = false
-    setLoading(true)
-    setError(null)
-    fetchModelProfileConfig(profile.id)
-      .then((config) => {
-        if (cancelled) return
-        setView(config)
-        setBaseUrl(config.baseUrl)
-        setModel(config.model)
-        setDimensions(config.dimensions ? String(config.dimensions) : "")
-        setDetected([])
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "配置读取失败")
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [profile.id, initialConfig])
+  const scrollErrorIntoView = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return
+    const scroller = scrollRef.current
+    if (scroller) scroller.scrollTop = scroller.scrollHeight
+  }, [])
 
   const handleDetect = async () => {
     const nextBaseUrl = baseUrl.trim()
@@ -326,7 +318,8 @@ function ProfileConfigForm({
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
         ...(nextDimensions !== undefined ? { dimensions: nextDimensions } : {}),
       })
-      setView(saved)
+      queryClient.setQueryData(["model-profile-config", profile.id], saved)
+      setSeededConfig(saved)
       setBaseUrl(saved.baseUrl)
       setModel(saved.model)
       setDimensions(saved.dimensions ? String(saved.dimensions) : "")
@@ -484,10 +477,14 @@ function ProfileConfigForm({
         {testResult ? (
           <TestResultLine result={testResult} className="" />
         ) : null}
-        {error ? (
-          <Alert tone="danger" title="操作失败" className="border px-3 py-2.5">
-            <span className="block text-[11px] leading-relaxed">{error}</span>
-          </Alert>
+        {activeError ? (
+          <div key={activeError} ref={scrollErrorIntoView}>
+            <Alert tone="danger" title="操作失败" className="border px-3 py-2.5">
+              <span className="block text-[11px] leading-relaxed">
+                {activeError}
+              </span>
+            </Alert>
+          </div>
         ) : null}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -520,50 +517,55 @@ export function SettingsDialog({
 }) {
   const { showToast } = useAppShell()
   const { refresh: refreshSession } = useSession()
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [profiles, setProfiles] = useState<ModelProfilePayload[]>([])
-  const [configs, setConfigs] = useState<
-    Record<string, ModelProfileConfigView | null>
-  >({})
+  const queryClient = useQueryClient()
+  const [wasOpen, setWasOpen] = useState(open)
+  const [openGeneration, setOpenGeneration] = useState(0)
   const [busy, setBusy] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [results, setResults] = useState<
     Record<string, ModelProfileTestResult>
   >({})
 
-  const load = async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const { profiles: list } = await fetchModelProfiles()
-      setProfiles(list)
-      // Warm the forms so opening a card renders it on the first frame
-      // instead of swapping a placeholder in mid-morph.
-      void Promise.all(
-        list.map(async (profile) => {
-          const config = await fetchModelProfileConfig(profile.id).catch(
-            () => null,
-          )
-          return [profile.id, config] as const
-        }),
-      ).then((entries) => setConfigs(Object.fromEntries(entries)))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "模型配置读取失败")
-    } finally {
-      setLoading(false)
-    }
+  if (wasOpen !== open) {
+    setWasOpen(open)
+    if (open) setOpenGeneration((generation) => generation + 1)
   }
 
-  useEffect(() => {
-    if (open) void load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+  const profilesQuery = useQuery({
+    queryKey: ["model-profiles"],
+    enabled: open,
+    staleTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const { profiles: list } = await fetchModelProfiles()
+      // Warm the forms so opening a card renders it on the first frame
+      // instead of swapping a placeholder in mid-morph.
+      for (const profile of list) {
+        void queryClient.prefetchQuery({
+          queryKey: ["model-profile-config", profile.id],
+          queryFn: () => fetchModelProfileConfig(profile.id),
+          staleTime: 0,
+        })
+      }
+      return list
+    },
+  })
+
+  const profiles = profilesQuery.data ?? []
+  const loading =
+    profilesQuery.isPending ||
+    (profilesQuery.isFetching && !profilesQuery.data)
+  const error = profilesQuery.error
+    ? profilesQuery.error instanceof Error
+      ? profilesQuery.error.message
+      : "模型配置读取失败"
+    : null
 
   /** Re-read the cards after a save without unmounting the open quick look. */
   const refreshProfiles = async () => {
     try {
-      setProfiles((await fetchModelProfiles()).profiles)
+      const { profiles: next } = await fetchModelProfiles()
+      queryClient.setQueryData(["model-profiles"], next)
     } catch {
       // A failed refresh keeps the card data the dialog already shows.
     }
@@ -592,7 +594,12 @@ export function SettingsDialog({
     setBusy(true)
     try {
       const updated = await setModelProfileEnabled(profile.id, enabled)
-      setProfiles((previous) => previous.map((item) => item.id === updated.id ? updated : item))
+      queryClient.setQueryData<ModelProfilePayload[]>(
+        ["model-profiles"],
+        (previous) =>
+          previous?.map((item) => (item.id === updated.id ? updated : item)) ??
+          [updated],
+      )
       showToast(enabled ? "已启用 TypeSafe 决策模型" : "已切换到主 LLM Judge")
     } catch (err) {
       showToast(err instanceof Error ? err.message : "决策模型切换失败")
@@ -615,7 +622,7 @@ export function SettingsDialog({
         <Alert tone="danger" title="发生错误" className="border p-3">
 
             <p className="text-xs text-danger">模型配置读取失败：{error}</p>
-            <Button size="sm" className="mt-2" onClick={() => void load()}>
+            <Button size="sm" className="mt-2" onClick={() => void profilesQuery.refetch()}>
               重试
             </Button>
 
@@ -636,19 +643,14 @@ export function SettingsDialog({
             <div className="flex flex-col gap-4">
               {profiles.map((profile) => (
                 <ProfileCard
-                  key={profile.id}
+                  key={`${profile.id}:${openGeneration}`}
                   profile={profile}
-                  initialConfig={configs[profile.id] ?? null}
                   busy={busy}
                   testing={testingId === profile.id}
                   result={results[profile.id] ?? null}
                   onTest={(target) => void handleTest(target)}
                   onToggleDecision={(target, enabled) => void handleToggleDecision(target, enabled)}
-                  onSaved={(saved) => {
-                    setConfigs((previous) => ({
-                      ...previous,
-                      [profile.id]: saved,
-                    }))
+                  onSaved={() => {
                     void refreshProfiles()
                     if (profile.id === "embedding" || profile.id === "typesafe") void refreshSession()
                   }}

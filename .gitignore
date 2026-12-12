@@ -43,6 +43,7 @@
 /scripts/*
 !/scripts/builtin_pdf_extract.py
 !/scripts/builtin_pdf_preview.py
+!/scripts/check-no-use-effect.cjs
 !/scripts/copy-docreader-proto.cjs
 !/scripts/demo-rebuild.ts
 !/scripts/demo-reset.ts

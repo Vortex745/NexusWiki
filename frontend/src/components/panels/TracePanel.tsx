@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 import { X } from "../ui/icons"
 import { useConversation } from "../../conversation/useConversation"
 import { useMediaQuery } from "../../lib/hooks"
@@ -35,11 +35,20 @@ export function TracePanel({
     [...messages].reverse().find((item) => item.role === "assistant") ??
     null
   const events = message?.traceEvents ?? []
-  useEffect(() => setTab(initialTab), [initialTab, messageId, referenceId])
-  useEffect(() => {
-    if (open && referenceId) focusReference(referenceId)
-  }, [open, referenceId, focusReference])
+  const tabScopeKey = `${initialTab}:${messageId ?? ""}:${referenceId ?? ""}`
+  const [lastTabScopeKey, setLastTabScopeKey] = useState(tabScopeKey)
+  if (lastTabScopeKey !== tabScopeKey) {
+    setLastTabScopeKey(tabScopeKey)
+    setTab(initialTab)
+  }
+  const focusReferenceOnOpen = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (node && open && referenceId) focusReference(referenceId)
+    },
+    [open, referenceId, focusReference],
+  )
   const body = (showClose: boolean) => (
+    <div ref={focusReferenceOnOpen} className="flex h-full min-h-0 flex-1 flex-col">
     <Tabs
       value={tab}
       onValueChange={setTab}
@@ -92,6 +101,7 @@ export function TracePanel({
         </TabsContent>
       </div>
     </Tabs>
+    </div>
   )
   if (isMobile)
     return (

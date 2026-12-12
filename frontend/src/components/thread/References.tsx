@@ -6,7 +6,7 @@ import {
   formatReferenceLocation,
   type Reference,
 } from "@core/conversation"
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
+import { useCallback, useRef, useState, type Ref } from "react"
 
 import { useAppShell } from "../../runtime/AppShellContext"
 
@@ -20,7 +20,7 @@ const REVEAL_MS = 300
  * disclosure, scrolls the matching row into view, and highlights it briefly.
  */
 export function useReferenceHighlight() {
-  const rootRef = useRef<HTMLDivElement | null>(null)
+  const rootNodeRef = useRef<HTMLDivElement | null>(null)
   const highlightTimer = useRef<number | null>(null)
   const scrollTimer = useRef<number | null>(null)
   // Mirrors `open` so `focusReference` stays identity-stable: it is captured by
@@ -29,6 +29,29 @@ export function useReferenceHighlight() {
   const openRef = useRef(false)
   const [open, setOpen] = useState(false)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
+
+  const clearTimers = useCallback(() => {
+    if (highlightTimer.current !== null) {
+      window.clearTimeout(highlightTimer.current)
+      highlightTimer.current = null
+    }
+    if (scrollTimer.current !== null) {
+      window.clearTimeout(scrollTimer.current)
+      scrollTimer.current = null
+    }
+  }, [])
+
+  const rootRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rootNodeRef.current = node
+      if (!node) return
+      return () => {
+        clearTimers()
+        if (rootNodeRef.current === node) rootNodeRef.current = null
+      }
+    },
+    [clearTimers],
+  )
 
   const toggle = useCallback((next: boolean) => {
     openRef.current = next
@@ -48,7 +71,7 @@ export function useReferenceHighlight() {
       // already-open one scrolls on the next frame.
       scrollTimer.current = window.setTimeout(
         () => {
-          rootRef.current
+          rootNodeRef.current
             ?.querySelector(
               `[data-reference-item="${CSS.escape(referenceId)}"]`,
             )
@@ -67,21 +90,12 @@ export function useReferenceHighlight() {
     [toggle],
   )
 
-  useEffect(
-    () => () => {
-      if (highlightTimer.current !== null)
-        window.clearTimeout(highlightTimer.current)
-      if (scrollTimer.current !== null) window.clearTimeout(scrollTimer.current)
-    },
-    [],
-  )
-
   return { rootRef, open, toggle, highlightedId, focusReference }
 }
 
 export interface ReferencesPanelProps {
   references: readonly Reference[]
-  rootRef: RefObject<HTMLDivElement | null>
+  rootRef: Ref<HTMLDivElement>
   open: boolean
   onToggle: (next: boolean) => void
   highlightedId: string | null

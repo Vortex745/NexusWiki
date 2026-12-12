@@ -1,4 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react"
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react"
 
 import {
   fetchAuthConfig,
@@ -34,65 +41,122 @@ export interface SessionApi {
   refresh(): Promise<void>
 }
 
-const SessionContext = createContext<SessionApi | null>(null)
+interface SessionStore {
+  getSnapshot(): SessionState
+  subscribe(listener: () => void): () => void
+  signIn(id: string, password: string): Promise<void>
+  signOut(): void
+  refresh(): Promise<void>
+}
 
-export function SessionProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<SessionState>({ status: "loading" })
-  const loadSeq = useRef(0)
+function createSessionStore(
+  notifyChange: () => ((state: SessionState) => void) | undefined,
+): SessionStore {
+  let state: SessionState = { status: "loading" }
+  let loadSeq = 0
+  let started = false
+  const listeners = new Set<() => void>()
 
-  const load = useCallback(async () => {
-    const seq = ++loadSeq.current
+  const emit = (next: SessionState) => {
+    state = next
+    notifyChange()?.(next)
+    for (const listener of listeners) listener()
+  }
+
+  const load = async () => {
+    const seq = ++loadSeq
     try {
       const session = await fetchSession()
-      if (seq !== loadSeq.current) return
+      if (seq !== loadSeq) return
       if (session) {
-        setState({ status: "signed-in", session })
+        emit({ status: "signed-in", session })
         return
       }
       const authConfig = await fetchAuthConfig()
-      if (seq !== loadSeq.current) return
-      setState(
+      if (seq !== loadSeq) return
+      emit(
         authConfig.demoAuth
           ? { status: "anonymous", authConfig }
-          : { status: "error", message: "服务器要求身份认证，但未启用本地登录" }
+          : { status: "error", message: "服务器要求身份认证，但未启用本地登录" },
       )
     } catch (error) {
-      if (seq !== loadSeq.current) return
-      setState({
+      if (seq !== loadSeq) return
+      emit({
         status: "error",
         message: error instanceof Error ? error.message : "身份读取失败",
       })
     }
-  }, [])
+  }
 
-  useEffect(() => {
-    // A rejected token means the session is gone — drop it and re-resolve
-    // rather than leaving the UI in a signed-in state the server no longer
-    // honours.
-    setUnauthorizedHandler(() => {
-      setAccessToken(null)
-      void load()
-    })
-    void load()
-    return () => setUnauthorizedHandler(null)
-  }, [load])
+  const signIn = async (id: string, password: string) => {
+    await requestSignIn(id, password)
+    await load()
+  }
 
-  const signIn = useCallback(
-    async (id: string, password: string) => {
-      await requestSignIn(id, password)
-      await load()
-    },
-    [load]
-  )
-
-  const signOut = useCallback(() => {
+  const signOut = () => {
     setAccessToken(null)
     void load()
-  }, [load])
+  }
+
+  const subscribe = (listener: () => void) => {
+    const wasEmpty = listeners.size === 0
+    listeners.add(listener)
+    if (wasEmpty) {
+      // A rejected token means the session is gone — drop it and re-resolve
+      // rather than leaving the UI in a signed-in state the server no longer
+      // honours.
+      setUnauthorizedHandler(() => {
+        setAccessToken(null)
+        void load()
+      })
+      if (!started) {
+        started = true
+        void load()
+      }
+    }
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) {
+        setUnauthorizedHandler(null)
+      }
+    }
+  }
+
+  return {
+    getSnapshot: () => state,
+    subscribe,
+    signIn,
+    signOut,
+    refresh: load,
+  }
+}
+
+const SessionContext = createContext<SessionApi | null>(null)
+
+export function SessionProvider({
+  children,
+  onStateChange,
+}: {
+  children: React.ReactNode
+  onStateChange?: (state: SessionState) => void
+}) {
+  const onStateChangeRef = useRef(onStateChange)
+  onStateChangeRef.current = onStateChange
+  const [store] = useState(() => createSessionStore(() => onStateChangeRef.current))
+  const state = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  )
 
   const value = useMemo<SessionApi>(
-    () => ({ state, signIn, signOut, refresh: load }),
-    [state, signIn, signOut, load],
+    () => ({
+      state,
+      signIn: store.signIn,
+      signOut: store.signOut,
+      refresh: store.refresh,
+    }),
+    [state, store],
   )
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>

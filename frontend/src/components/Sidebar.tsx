@@ -27,7 +27,7 @@ import {
   Upload,
   X,
 } from "./ui/icons"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { IconProps, SwapIconProps } from "./ui/Icon"
 
 import { useConversation } from "../conversation/useConversation"
@@ -867,8 +867,8 @@ function AssistantSelector() {
   const { status, assistants, selectedId, error } = useAssistants()
   const { showToast } = useAppShell()
   const [open, setOpen] = useState(true)
-  useEffect(() => {
-    assistantStore.ensureLoaded()
+  const ensureAssistantsLoaded = useCallback((node: HTMLDivElement | null) => {
+    if (node) assistantStore.ensureLoaded()
   }, [])
   const rows: { id: string | null; name: string }[] = [
     { id: null, name: "默认专家" },
@@ -896,7 +896,7 @@ function AssistantSelector() {
     showToast(row.id === null ? "已切换到默认专家" : `已切换到「${row.name}」`)
   }
   return (
-    <div>
+    <div ref={ensureAssistantsLoaded}>
       {/* Sticky, so the fold control survives however far the list scrolls. The
           fieldset keeps its legend for the accessible name; this is the visible
           title. */}
@@ -1071,21 +1071,25 @@ function WorkspaceMenu({ collapsed = false }: { collapsed?: boolean }) {
 
   // The panel is inline, so it only goes away when someone asks for the chat
   // back: clicking outside it, or Escape.
-  useEffect(() => {
-    if (!expanded) return
-    const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setExpanded(false)
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setExpanded(false)
-    }
-    document.addEventListener("pointerdown", onPointerDown)
-    document.addEventListener("keydown", onKey)
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown)
-      document.removeEventListener("keydown", onKey)
-    }
-  }, [expanded])
+  const menuRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rootRef.current = node
+      if (!node || !expanded) return
+      const onPointerDown = (event: PointerEvent) => {
+        if (!node.contains(event.target as Node)) setExpanded(false)
+      }
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === "Escape") setExpanded(false)
+      }
+      document.addEventListener("pointerdown", onPointerDown)
+      document.addEventListener("keydown", onKey)
+      return () => {
+        document.removeEventListener("pointerdown", onPointerDown)
+        document.removeEventListener("keydown", onKey)
+      }
+    },
+    [expanded],
+  )
 
   const openModule = (action: () => void) => {
     rootRef.current?.querySelector<HTMLButtonElement>("button")?.focus()
@@ -1097,7 +1101,7 @@ function WorkspaceMenu({ collapsed = false }: { collapsed?: boolean }) {
   const panelOpen = expanded && !collapsed
 
   return (
-    <div ref={rootRef} className="flex flex-col">
+    <div ref={menuRef} className="flex flex-col">
       <SidebarButton
         icon={LayoutGrid}
         label="工作区"
@@ -1167,8 +1171,8 @@ export function Sidebar({ collapsed, isDark, onToggleTheme }: SidebarProps) {
   const { openAdmin } = useAppShell()
 
   // Ticket 08 (KB-04): load the knowledge-base list once per sign-in.
-  useEffect(() => {
-    knowledgeStore.ensureLoaded()
+  const ensureKnowledgeLoaded = useCallback((node: HTMLDivElement | null) => {
+    if (node) knowledgeStore.ensureLoaded()
   }, [])
 
   const searchLaneRef = useRef<HTMLDivElement>(null)
@@ -1208,6 +1212,7 @@ export function Sidebar({ collapsed, isDark, onToggleTheme }: SidebarProps) {
     <>
       <ShadcnSidebar aria-label="工作区导航">
         <div
+          ref={ensureKnowledgeLoaded}
           data-collapsed={collapsed ? "true" : "false"}
           className="sidebar-shell flex h-full min-h-0 flex-col overflow-x-hidden px-3 py-3"
         >

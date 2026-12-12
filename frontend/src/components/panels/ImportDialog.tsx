@@ -6,7 +6,8 @@ import { Button as UiButton } from "@/components/ui/Button"
 import { Select as UiSelect } from "@/components/ui/Controls"
 import { InlineMessage } from "../ui/containers"
 import { PanelDialog } from "../ui/Dialog"
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore } from "react"
+import { useQuery } from "@tanstack/react-query"
 
 import {
   cancelIngest,
@@ -282,6 +283,10 @@ async function collectCatalogEntries(
   return collected
 }
 
+const EMPTY_DOCUMENT_FOLDERS: DocumentFolderPayload[] = []
+const EMPTY_RECORDS: DocumentCatalogEntryPayload[] = []
+const getUnmountCleanupSnapshot = () => 0
+
 export function ImportDialog({
   open,
   onClose,
@@ -312,26 +317,23 @@ export function ImportDialog({
   const [showCreateBase, setShowCreateBase] = useState(false)
   // The directory this batch is filed into. A document folder belongs to ONE
   // knowledge base, so the picker waits for a target base.
-  const [documentFolders, setDocumentFolders] = useState<
-    DocumentFolderPayload[]
-  >([])
-  const [documentFoldersStatus, setDocumentFoldersStatus] = useState<
-    "idle" | "loading" | "ready"
-  >("idle")
+  const [prevKnowledgeBaseId, setPrevKnowledgeBaseId] = useState(knowledgeBaseId)
   const [documentFolderId, setDocumentFolderId] = useState("")
   const [categoryCreatorOpen, setCategoryCreatorOpen] = useState(false)
   const [categoryDraft, setCategoryDraft] = useState("")
   const [pendingCategoryName, setPendingCategoryName] = useState("")
 
+  if (prevKnowledgeBaseId !== knowledgeBaseId) {
+    setPrevKnowledgeBaseId(knowledgeBaseId)
+    setDocumentFolderId("")
+    setPendingCategoryName("")
+    setCategoryCreatorOpen(false)
+  }
+
   const [parser, setParser] = useState("")
   const [tagsText, setTagsText] = useState("")
 
   const [tab, setTab] = useState<"local" | "url" | "records">("local")
-  const [records, setRecords] = useState<DocumentCatalogEntryPayload[]>([])
-  const [recordsStatus, setRecordsStatus] = useState<
-    "idle" | "loading" | "ready" | "error"
-  >("idle")
-  const [recordsError, setRecordsError] = useState<string | null>(null)
   const [urlMode, setUrlMode] = useState<"single" | "sitemap">("single")
   const [url, setUrl] = useState("")
   const [maxPages, setMaxPages] = useState(50)
@@ -404,78 +406,106 @@ export function ImportDialog({
   const pollTimer = useRef<number | null>(null)
   const pollingRef = useRef(false)
   const completionNotifiedRef = useRef(false)
+  // A settled row stays readable for a short window, then folds out of the
+  // queue into the 上传记录 tab — server-known documents live in the catalog,
+  // session-only outcomes (a rejected upload) live in the session tray.
+  const hideTimers = useRef(new Map<string, number>())
+  const wasOpenRef = useRef(false)
+  const onActiveCountChangeRef = useRef(onActiveCountChange)
+  onActiveCountChangeRef.current = onActiveCountChange
+  const tabRef = useRef(tab)
+  tabRef.current = tab
 
-  useEffect(() => {
-    if (open) void knowledgeStore.refresh()
-  }, [open])
+  const refreshOnOpen = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) {
+        wasOpenRef.current = false
+        return
+      }
+      if (open && !wasOpenRef.current) void knowledgeStore.refresh()
+      wasOpenRef.current = open
+    },
+    [open],
+  )
 
   // The upload records are the server's own catalog rows (the queue above is
   // session-local): they survive a dialog close, a reload, and a device switch.
-  const loadRecords = useCallback(async () => {
-    if (!knowledgeBaseId) {
-      setRecords([])
-      setRecordsStatus("idle")
-      return
-    }
-    setRecordsStatus("loading")
-    setRecordsError(null)
-    try {
+  const recordsQuery = useQuery({
+    queryKey: ["import-records", knowledgeBaseId],
+    enabled: open && tab === "records" && Boolean(knowledgeBaseId),
+    staleTime: 0,
+    retry: false,
+    queryFn: async () => {
       const body = await fetchKnowledgeBaseDocuments(
         knowledgeBaseId,
         { page: 1, status: "", tag: "", folder: "" },
         50,
       )
-      setRecords(body.documents)
-      setRecordsStatus("ready")
-    } catch (reason) {
-      setRecordsError(errorMessageOf(reason))
-      setRecordsStatus("error")
-    }
-  }, [knowledgeBaseId])
+      return body.documents
+    },
+  })
+  const records = knowledgeBaseId
+    ? (recordsQuery.data ?? EMPTY_RECORDS)
+    : EMPTY_RECORDS
+  const recordsStatus: "idle" | "loading" | "ready" | "error" = !knowledgeBaseId
+    ? "idle"
+    : recordsQuery.isPending || recordsQuery.isFetching
+      ? "loading"
+      : recordsQuery.isError
+        ? "error"
+        : "ready"
+  const recordsError = recordsQuery.error
+    ? errorMessageOf(recordsQuery.error)
+    : null
+  const refetchRecordsRef = useRef<() => Promise<unknown>>(() =>
+    Promise.resolve(),
+  )
+  refetchRecordsRef.current = () =>
+    knowledgeBaseId ? recordsQuery.refetch() : Promise.resolve()
 
-  useEffect(() => {
-    if (open && tab === "records") void loadRecords()
-  }, [open, tab, loadRecords])
+  const loadRecords = useCallback(async () => {
+    await refetchRecordsRef.current()
+  }, [])
 
-  useEffect(() => {
-    onActiveCountChange?.(countActiveImports(queue))
-  }, [queue, onActiveCountChange])
-
-  useEffect(() => {
-    if (!knowledgeBaseId) {
-      setDocumentFolders([])
-      setDocumentFoldersStatus("idle")
-      setDocumentFolderId("")
-      setPendingCategoryName("")
-      setCategoryCreatorOpen(false)
-      return
-    }
-    let cancelled = false
-    setDocumentFoldersStatus("loading")
-    void fetchDocumentFolders(knowledgeBaseId)
-      .then((list) => {
-        if (cancelled) return
-        setDocumentFolders(list)
-        setDocumentFoldersStatus("ready")
-      })
-      .catch(() => {
-        if (cancelled) return
+  const documentFoldersQuery = useQuery({
+    queryKey: ["import-document-folders", knowledgeBaseId],
+    enabled: Boolean(knowledgeBaseId),
+    staleTime: 0,
+    retry: false,
+    queryFn: () =>
+      fetchDocumentFolders(knowledgeBaseId).catch(() => {
         // The picker simply offers "新建" only; the upload path still registers
         // whatever name is typed, so a failed list is not a blocked import.
-        setDocumentFolders([])
-        setDocumentFoldersStatus("ready")
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [knowledgeBaseId])
+        return [] as DocumentFolderPayload[]
+      }),
+  })
+  const documentFolders = knowledgeBaseId
+    ? (documentFoldersQuery.data ?? EMPTY_DOCUMENT_FOLDERS)
+    : EMPTY_DOCUMENT_FOLDERS
+  const documentFoldersStatus: "idle" | "loading" | "ready" = !knowledgeBaseId
+    ? "idle"
+    : documentFoldersQuery.isPending
+      ? "loading"
+      : "ready"
 
-  // Clear the poll timer when the dialog unmounts.
-  useEffect(
-    () => () => {
-      if (pollTimer.current !== null) window.clearInterval(pollTimer.current)
-    },
-    [],
+  // Clear poll and fold timers only when ImportDialog itself unmounts — closing
+  // the modal keeps background uploads and polling alive.
+  const subscribeUnmountCleanup = useCallback(() => {
+    return () => {
+      if (pollTimer.current !== null) {
+        window.clearInterval(pollTimer.current)
+        pollTimer.current = null
+      }
+      hideTimers.current.forEach((timer) => {
+        window.clearTimeout(timer)
+      })
+      hideTimers.current.clear()
+    }
+  }, [])
+  useSyncExternalStore(
+    subscribeUnmountCleanup,
+    getUnmountCleanupSnapshot,
+    getUnmountCleanupSnapshot,
   )
 
   /** Every queue write goes through here. The REF is the source of truth and
@@ -486,14 +516,11 @@ export function ImportDialog({
     (mutate: (current: ImportItem[]) => ImportItem[]) => {
       queueRef.current = mutate(queueRef.current)
       setQueue(queueRef.current)
+      onActiveCountChangeRef.current?.(countActiveImports(queueRef.current))
     },
     [],
   )
 
-  // A settled row stays readable for a short window, then folds out of the
-  // queue into the 上传记录 tab — server-known documents live in the catalog,
-  // session-only outcomes (a rejected upload) live in the session tray.
-  const hideTimers = useRef(new Map<string, number>())
   const scheduleHide = useCallback(
     (id: string) => {
       if (hideTimers.current.has(id)) return
@@ -507,11 +534,11 @@ export function ImportDialog({
           ),
         )
         // The row is only "moved" once the records list shows it.
-        if (tab === "records") void loadRecords()
+        if (tabRef.current === "records") void refetchRecordsRef.current()
       }, TERMINAL_ROW_VISIBLE_MS)
       hideTimers.current.set(id, timer)
     },
-    [mutateQueue, tab, loadRecords],
+    [mutateQueue],
   )
   const cancelHide = useCallback((id: string) => {
     const timer = hideTimers.current.get(id)
@@ -545,15 +572,6 @@ export function ImportDialog({
       mutateQueue((current) => [...current, ...items])
     },
     [mutateQueue],
-  )
-
-  useEffect(
-    () => () => {
-      for (const timer of hideTimers.current.values())
-        window.clearTimeout(timer)
-      hideTimers.current.clear()
-    },
-    [],
   )
 
   /** Registers a wave in BOTH the state and its ref: workers read the ref in
@@ -1596,7 +1614,7 @@ export function ImportDialog({
         title="导入知识库文档"
         className="sm:max-w-[640px]"
       >
-        <div className="flex flex-col gap-4 px-5 py-6">
+        <div ref={refreshOnOpen} className="flex flex-col gap-4 px-5 py-6">
           <Alert tone="danger" title="需要先配置 Embedding 模型">
             <span className="block text-xs leading-relaxed">
               当前工作区还没有嵌入模型，导入的文件或文件夹无法建立向量索引。请先在「模型设置」里保存 Embedding 的 Base URL、模型与向量维度，再回来导入。
@@ -1631,7 +1649,10 @@ export function ImportDialog({
       title="导入知识库文档"
       className="sm:max-w-[640px] h-[min(760px,calc(100dvh-64px))]"
     >
-      <div className="flex-none border-b border-line px-5 py-3 max-md:px-4">
+      <div
+        ref={refreshOnOpen}
+        className="flex-none border-b border-line px-5 py-3 max-md:px-4"
+      >
         {baseStatus === "ready" && bases.length === 0 ? (
           <div className="rounded-[14px] border border-dashed border-line bg-surface-subtle px-4 py-4 text-center">
             <p className="text-xs font-medium text-ink">暂无知识库</p>

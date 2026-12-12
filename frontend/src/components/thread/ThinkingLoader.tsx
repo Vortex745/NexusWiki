@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState, useSyncExternalStore } from "react"
 
 /* ---------------------------------------------------------------------------
    Pixel-grid loader for the gap between "run started" and "first token".
@@ -72,15 +72,42 @@ function LoaderGrid({ variant }: { variant: ThinkingLoaderVariant }) {
   )
 }
 
+let tenthClockNow = Date.now()
+let tenthClockTimer: number | null = null
+const tenthClockListeners = new Set<() => void>()
+
+function subscribeTenthClock(listener: () => void) {
+  tenthClockListeners.add(listener)
+  if (tenthClockTimer === null && typeof window !== "undefined") {
+    tenthClockNow = Date.now()
+    tenthClockTimer = window.setInterval(() => {
+      tenthClockNow = Date.now()
+      for (const cb of tenthClockListeners) cb()
+    }, 100)
+  }
+  return () => {
+    tenthClockListeners.delete(listener)
+    if (tenthClockListeners.size === 0 && tenthClockTimer !== null) {
+      window.clearInterval(tenthClockTimer)
+      tenthClockTimer = null
+    }
+  }
+}
+
+function getTenthClockSnapshot() {
+  return tenthClockNow
+}
+
 /** Tenths of a second since this loader mounted, which is close enough to the
  *  start of the run to be honest, and rolls over to `m s` past a minute. */
 function useElapsed() {
-  const [ticks, setTicks] = useState(0)
-  useEffect(() => {
-    const timer = window.setInterval(() => setTicks((t) => t + 1), 100)
-    return () => window.clearInterval(timer)
-  }, [])
-  const total = ticks / 10
+  const [mountedAt] = useState(() => Date.now())
+  const now = useSyncExternalStore(
+    subscribeTenthClock,
+    getTenthClockSnapshot,
+    () => mountedAt,
+  )
+  const total = Math.max(0, Math.floor((now - mountedAt) / 100)) / 10
   return total < 60
     ? `${total.toFixed(1)}s`
     : `${Math.floor(total / 60)}m ${(total % 60).toFixed(1)}s`

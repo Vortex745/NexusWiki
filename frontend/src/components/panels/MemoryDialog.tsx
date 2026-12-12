@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 
 import { Alert } from "../arc/alert/alert"
 import { Button } from "../arc/button/button"
@@ -38,12 +38,6 @@ const SECTION_FIELDS: Array<{
   },
 ]
 
-const EMPTY_DRAFT: MemorySections = {
-  workBackground: "",
-  personalBackground: "",
-  recentActivity: "",
-}
-
 export function MemoryDialog({
   open,
   onClose,
@@ -53,38 +47,43 @@ export function MemoryDialog({
 }) {
   const { profile, loaded, failed, refresh, save, reset } = useMemoryApi()
   const { showToast } = useAppShell()
-  const [draft, setDraft] = useState<MemorySections>({
-    workBackground: profile.workBackground,
-    personalBackground: profile.personalBackground,
-    recentActivity: profile.recentActivity,
-  })
+  const [editedDraft, setEditedDraft] = useState<MemorySections | null>(null)
+  const [wasOpen, setWasOpen] = useState(open)
   const [busy, setBusy] = useState(false)
   const [confirmingReset, setConfirmingReset] = useState(false)
   const returnFocus = useRef<HTMLElement | null>(null)
 
+  if (wasOpen !== open) {
+    setWasOpen(open)
+    if (!open) {
+      setEditedDraft(null)
+      setConfirmingReset(false)
+    }
+  }
+
+  const wasOpenRef = useRef(false)
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+
   // A profile refreshed in the background (a new session finished summarizing)
   // must be re-read when the panel opens, not shown stale.
-  useEffect(() => {
-    if (!open) return
-    void refresh()
-  }, [open, refresh])
+  const refreshOnOpen = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) {
+        wasOpenRef.current = false
+        return
+      }
+      if (open && !wasOpenRef.current) void refreshRef.current()
+      wasOpenRef.current = open
+    },
+    [open],
+  )
 
-  useEffect(() => {
-    // A background refresh must never overwrite text the owner is typing.
-    setDraft((current) => {
-      const dirtyNow =
-        current.workBackground !== profile.workBackground ||
-        current.personalBackground !== profile.personalBackground ||
-        current.recentActivity !== profile.recentActivity
-      return dirtyNow
-        ? current
-        : {
-            workBackground: profile.workBackground,
-            personalBackground: profile.personalBackground,
-            recentActivity: profile.recentActivity,
-          }
-    })
-  }, [profile])
+  const draft: MemorySections = editedDraft ?? {
+    workBackground: profile.workBackground,
+    personalBackground: profile.personalBackground,
+    recentActivity: profile.recentActivity,
+  }
 
   const dirty =
     draft.workBackground !== profile.workBackground ||
@@ -96,6 +95,7 @@ export function MemoryDialog({
     setBusy(true)
     try {
       await save(draft)
+      setEditedDraft(null)
       showToast("已保存长期记忆")
     } catch (error) {
       showToast(error instanceof Error ? error.message : "长期记忆保存失败")
@@ -107,7 +107,7 @@ export function MemoryDialog({
   const handleReset = async () => {
     try {
       await reset()
-      setDraft(EMPTY_DRAFT)
+      setEditedDraft(null)
       showToast("已重置长期记忆")
     } catch (error) {
       showToast(error instanceof Error ? error.message : "长期记忆重置失败")
@@ -148,18 +148,23 @@ export function MemoryDialog({
             请稍后重试。
           </Alert>
         ) : null}
-        <div className="grid gap-5">
+        <div ref={refreshOnOpen} className="grid gap-5">
           {SECTION_FIELDS.map((field) => (
             <Textarea
               key={field.key}
               label={field.label}
               value={draft[field.key]}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  [field.key]: event.target.value,
+              onChange={(event) => {
+                const value = event.target.value
+                setEditedDraft((current) => ({
+                  ...(current ?? {
+                    workBackground: profile.workBackground,
+                    personalBackground: profile.personalBackground,
+                    recentActivity: profile.recentActivity,
+                  }),
+                  [field.key]: value,
                 }))
-              }
+              }}
               rows={field.rows}
               maxLength={MAX_SECTION_CHARS}
               placeholder={field.placeholder}
