@@ -2,6 +2,7 @@
 # Usage:
 #   docker compose -f docker-compose.op-stack.yml up -d elasticsearch neo4j
 #   docker compose -f docker-compose.op-stack.yml --profile observability up -d
+#   docker compose -f docker-compose.op-stack.yml --profile observability up -d loki grafana
 #   docker compose -f docker-compose.op-stack.yml down
 #
 # Service mapping to OP blockers:
@@ -10,12 +11,17 @@
 #   - langfuse:      OP-05 (observability) — port 3000 (v3 web, accepts OTLP)
 #   - langfuse-worker: OP-05 (v3 ingestion worker: S3 + Redis → ClickHouse)
 #   - langfuse-pg / -redis / -clickhouse / -minio: OP-05 persistence + queue + object store
+#   - loki:        log store (observability), host port 3100, accepts OTLP logs
+#   - grafana:     log dashboards (observability), port 3002
 #
 # After starting:
 #   - ES:      curl http://localhost:9201/_cluster/health
 #   - Neo4j:   cypher -u neo4j -p localpassword bolt://localhost:17687 "RETURN 1"
 #   - Langfuse: open http://localhost:3000 (headless init below creates the
 #     org/project/keys; no UI first-run step needed)
+#   - Loki:    curl http://127.0.0.1:3100/ready
+#   - Grafana: open http://127.0.0.1:3002 (the provisioning below adds the Loki
+#     datasource and the log dashboard; no UI first-run step needed)
 #
 # Langfuse v3 is required for OTel: OTLP ingestion ships from v3.22.0 and the
 # v2 line has no /api/public/otel endpoint (verified 2026-10-20, LO-01).
@@ -281,6 +287,65 @@ services:
         condition: service_completed_successfully
     environment: *langfuse-env
 
+  loki:
+    <<: *service-defaults
+    profiles: [observability]
+    image: grafana/loki:3.7.11
+    container_name: op-local-loki
+    command: -config.file=/etc/loki/config.yaml
+    ports:
+      - "127.0.0.1:${LOKI_HOST_PORT:-3100}:3100"
+    volumes:
+      - op-loki-data:/loki
+      - ./docker/observability/loki-config.yaml:/etc/loki/config.yaml:ro
+    cpus: 1.0
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "/usr/bin/loki", "-health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  grafana:
+    <<: *service-defaults
+    profiles: [observability]
+    image: grafana/grafana:11.6.16
+    container_name: op-local-grafana
+    depends_on:
+      loki:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3002}:3000"
+    volumes:
+      - op-grafana-data:/var/lib/grafana
+      # Mount only the two provisioned directories. Replacing the whole
+      # provisioning directory hides the image's alerting/ and plugins/ folders,
+      # and Grafana 11.6 then logs a provisioning error for each at startup.
+      - ./docker/observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./docker/observability/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+    environment:
+      # 11.6.16 warns at startup that org_role is deprecated and "only viewer
+      # role is supported"; it still grants Admin.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      # No usage report, version checks or feedback links, and no plugin
+      # downloads at startup (11.6 preinstalls two app plugins by default).
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_ANALYTICS_FEEDBACK_LINKS_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    cpus: 0.5
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
 volumes:
   op-es-data:
   op-neo4j-data:
@@ -290,3 +355,5 @@ volumes:
   op-langfuse-redis-data:
   op-langfuse-clickhouse-data:
   op-langfuse-minio-data:
+  op-loki-data:
+  op-grafana-data:

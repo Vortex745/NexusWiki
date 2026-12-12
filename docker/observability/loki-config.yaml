@@ -1,0 +1,48 @@
+# log_stream (system | agent) is promoted to an index label on purpose; it has
+# exactly two values. High-cardinality keys (requestId, traceId, spanId, run_id,
+# session_id) must never become labels. They stay structured metadata and are
+# filtered in LogQL.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  allow_structured_metadata: true
+  retention_period: 168h
+  otlp_config:
+    log_attributes:
+      - action: index_label
+        attributes:
+          - log_stream
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+
+analytics:
+  reporting_enabled: false

@@ -37,6 +37,7 @@ services:
       # selected explicitly in the local .env / .env.example.
       MASTRA_PROMOTION_ARTIFACT: ${DOCKER_PROMOTION_ARTIFACT:-/app/release-artifacts/promotion.json}
       LANGFUSE_BASE_URL: ${DOCKER_LANGFUSE_BASE_URL:-http://langfuse:3000}
+      OTEL_LOGS_ENDPOINT: ${DOCKER_OTEL_LOGS_ENDPOINT:-http://loki:3100/otlp/v1/logs}
     ports:
       - "127.0.0.1:${API_HOST_PORT:-3001}:3001"
     volumes:

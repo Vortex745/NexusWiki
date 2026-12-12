@@ -37,6 +37,7 @@
 /docker/*
 !/docker/nginx.conf
 !/docker/requirements.txt
+!/docker/observability/
 
 # Runtime parsing, setup, diagnostics, migration, and promotion checks.
 /scripts/*
