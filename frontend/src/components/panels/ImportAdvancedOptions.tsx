@@ -38,7 +38,7 @@ export function ImportAdvancedOptions({
               </option>
             ))}
           </UiSelect>
-          <p className="text-[11px] text-faint/70">
+          <p className="text-[11px] text-faint">
             自动解析按页识别文字层与扫描页；强制 OCR 将整份 PDF 作为扫描件处理。
           </p>
         </FormField>

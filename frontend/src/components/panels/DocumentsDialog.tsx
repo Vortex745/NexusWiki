@@ -181,7 +181,7 @@ function DocumentRow({
               {STATUS_LABELS[doc.status] ?? doc.status}
             </StatusBadge>
             {/* Metadata, not status: no border, no fill. */}
-            <span className="flex-none font-mono text-[10px] text-faint/60">
+            <span className="flex-none font-mono text-[10px] text-faint">
               v{doc.version}
             </span>
             {doc.active ? (
@@ -189,7 +189,7 @@ function DocumentRow({
             ) : null}
           </div>
           {subtitle ? (
-            <p className="mt-0.5 truncate text-[11px] text-faint/80">
+            <p className="mt-0.5 truncate text-[11px] text-faint">
               {subtitle}
             </p>
           ) : null}
@@ -770,7 +770,7 @@ export function DocumentsDialog({
             )}
           </div>
         ) : null}
-        <span className="ml-auto font-mono text-[11px] text-faint/70">
+        <span className="ml-auto font-mono text-[11px] text-faint">
           {catalog ? `${catalog.total} 篇` : ""}
         </span>
       </div>

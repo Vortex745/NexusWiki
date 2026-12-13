@@ -1635,7 +1635,7 @@ export function ImportDialog({
         {baseStatus === "ready" && bases.length === 0 ? (
           <div className="rounded-[14px] border border-dashed border-line bg-surface-subtle px-4 py-4 text-center">
             <p className="text-xs font-medium text-ink">暂无知识库</p>
-            <p className="mt-0.5 text-[11px] text-faint/70">
+            <p className="mt-0.5 text-[11px] text-faint">
               创建一个知识库后即可导入文档
             </p>
             {canCreate ? (
@@ -1824,7 +1824,7 @@ export function ImportDialog({
                 }
                 className="h-10 w-full border px-3.5"
               />
-              <p className="text-[11px] text-faint/70">
+              <p className="text-[11px] text-faint">
                 不支持需要登录或依赖 JS 渲染的页面（SPA
                 可能抓不到正文）；Sitemap 最多抓取 200 页
               </p>
@@ -1874,7 +1874,7 @@ export function ImportDialog({
                 <Icon icon={History} className="size-4 flex-none text-faint" />
                 上传记录
               </p>
-              <p className="mt-0.5 text-[11px] text-faint/70">
+              <p className="mt-0.5 text-[11px] text-faint">
                 {knowledgeBaseId
                   ? "当前知识库最近 50 条导入，已上传的文档可随时查看"
                   : "先在顶部选择目标知识库"}
@@ -1935,7 +1935,7 @@ export function ImportDialog({
                         >
                           {item.fileName}
                         </span>
-                        <span className="block truncate text-[11px] text-faint/70">
+                        <span className="block truncate text-[11px] text-faint">
                           {item.foldedAt
                             ? formatRecordedAt(
                                 new Date(item.foldedAt).toISOString(),
@@ -2025,7 +2025,7 @@ export function ImportDialog({
                         <span className="block truncate text-xs font-medium text-ink">
                           {record.title}
                         </span>
-                        <span className="block truncate text-[11px] text-faint/70">
+                        <span className="block truncate text-[11px] text-faint">
                           {formatRecordedAt(record.createdAt)} ·{" "}
                           {record.folder ?? "不归类"}
                           {record.retired ? " · 已归档" : ""}
@@ -2152,7 +2152,7 @@ export function ImportDialog({
                                   {errorView.text}
                                 </div>
                               ) : item.size > 0 ? (
-                                <div className="text-[11px] text-faint/70">
+                                <div className="text-[11px] text-faint">
                                   {formatBytes(item.size)}
                                 </div>
                               ) : null}
@@ -2185,14 +2185,14 @@ export function ImportDialog({
                                 </div>
                               ) : null}
                               {outcome?.oldVersionUsable ? (
-                                <div className="truncate text-[11px] text-faint/70">
+                                <div className="truncate text-[11px] text-faint">
                                   现有版本仍可正常使用
                                 </div>
                               ) : null}
                               {outcome?.state === "completed" &&
                               outcome.activationWarnings.length > 0 ? (
                                 <div
-                                  className="truncate text-[11px] text-faint/70"
+                                  className="truncate text-[11px] text-faint"
                                   title={outcome.activationWarnings.join("；")}
                                 >
                                   {describeActivationWarnings(

@@ -521,7 +521,7 @@ function FolderRow({
           className=" flex-none opacity-70"
         />
         <span className="truncate">{name}</span>
-        <span className="ml-auto flex-none font-mono text-[10px] text-faint/70">
+        <span className="ml-auto flex-none font-mono text-[10px] text-faint">
           {memberCount}
         </span>
       </UiButton>
@@ -655,7 +655,7 @@ function KnowledgeSelector() {
       >
         <div>
           {status === "loading" || (status === "idle" && bases.length === 0) ? (
-            <p className="px-3 py-2 text-xs text-faint/70">
+            <p className="px-3 py-2 text-xs text-faint">
               正在加载知识库…
             </p>
           ) : status === "error" ? (
@@ -672,7 +672,7 @@ function KnowledgeSelector() {
               </UiButton>
             </div>
           ) : bases.length === 0 && folders.length === 0 ? (
-            <p className="px-3 py-2 text-xs text-faint/70">
+            <p className="px-3 py-2 text-xs text-faint">
               暂无可用知识库
             </p>
           ) : (
@@ -764,7 +764,7 @@ function KnowledgeSelector() {
               {ungrouped.length > 0 ? (
                 <>
                   {folders.length > 0 ? (
-                    <p className="px-3 pt-1.5 text-[10px] text-faint/60">
+                    <p className="px-3 pt-1.5 text-[10px] text-faint">
                       未分类
                     </p>
                   ) : null}
@@ -795,7 +795,7 @@ function KnowledgeSelector() {
               ) : null}
             </>
           )}
-          <p className="px-3 pt-1 text-[10px] leading-relaxed text-faint/60">
+          <p className="px-3 pt-1 text-[10px] leading-relaxed text-faint">
             {selectedIds.length > 0
               ? `新对话将检索选中的 ${selectedIds.length} 个知识库`
               : "未选择时检索默认知识库"}
@@ -928,7 +928,7 @@ function AssistantSelector() {
         <div>
           {status === "loading" ||
           (status === "idle" && assistants.length === 0) ? (
-            <p className="px-3 py-2 text-xs text-faint/70">正在加载专家…</p>
+            <p className="px-3 py-2 text-xs text-faint">正在加载专家…</p>
           ) : status === "error" ? (
             <p className="px-3 py-2 text-xs text-danger">专家读取失败</p>
           ) : (
@@ -1271,7 +1271,10 @@ export function Sidebar({ collapsed, isDark, onToggleTheme }: SidebarProps) {
             </div>
 
             {/* Ticket 08 (KB-04): workspace knowledge-base selector */}
-            <div className="sidebar-module sidebar-module-scroll sidebar-module-shrink">
+            <div
+              className="sidebar-module sidebar-module-scroll sidebar-module-shrink"
+              inert={collapsed}
+            >
               <KnowledgeSelector />
             </div>
 
@@ -1279,7 +1282,10 @@ export function Sidebar({ collapsed, isDark, onToggleTheme }: SidebarProps) {
                 bottom padding keeps the selected row's border off the module's
                 scroll edge — flush against it, fractional font metrics clip
                 the 1px bottom border at non-100% display scaling. */}
-            <div className="sidebar-module sidebar-module-scroll pb-0.5">
+            <div
+              className="sidebar-module sidebar-module-scroll pb-0.5"
+              inert={collapsed}
+            >
               <AssistantSelector />
             </div>
 
@@ -1355,7 +1361,7 @@ export function Sidebar({ collapsed, isDark, onToggleTheme }: SidebarProps) {
                     }}
                   />
                   {threads.length === 0 ? (
-                    <p className="sidebar-copy px-2.5 py-2 text-xs text-faint/70">
+                    <p className="sidebar-copy px-2.5 py-2 text-xs text-faint">
                       暂无历史对话
                     </p>
                   ) : collapsed ? null : (

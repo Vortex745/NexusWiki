@@ -189,7 +189,7 @@ export function SyncDialog({
               创建
             </UiButton>
           </div>
-          <p className="mt-1.5 text-[10px] text-faint/60">
+          <p className="mt-1.5 text-[10px] text-faint">
             同步复用与导入一致的安全抓取（内网拒绝 / 重定向校验 /
             大小上限），内容经正常摄取流程入库；内容未变化时不会产生新版本。
           </p>
@@ -208,7 +208,7 @@ export function SyncDialog({
                       page.status === "failed"
                         ? "font-mono text-[10px] text-danger"
                         : page.status === "unchanged"
-                          ? "font-mono text-[10px] text-faint/70"
+                          ? "font-mono text-[10px] text-faint"
                           : "font-mono text-[10px] text-brand"
                     }
                   >
@@ -216,7 +216,7 @@ export function SyncDialog({
                   </span>{" "}
                   <span className="truncate">{page.uri}</span>
                   {page.detail ? (
-                    <span className="text-[10px] text-faint/60">
+                    <span className="text-[10px] text-faint">
                       {" "}
                       — {page.detail}
                     </span>
@@ -237,7 +237,7 @@ export function SyncDialog({
             数据源列表
           </p>
           {sources.length === 0 ? (
-            <p className="mt-2 text-xs text-faint/70">
+            <p className="mt-2 text-xs text-faint">
               还没有同步数据源。
             </p>
           ) : (
@@ -252,7 +252,7 @@ export function SyncDialog({
                       className={
                         source.state === "active"
                           ? "rounded bg-brand-subtle px-1 text-[10px] text-brand"
-                          : "rounded bg-surface-subtle px-1 text-[10px] text-faint/70"
+                          : "rounded bg-surface-subtle px-1 text-[10px] text-faint"
                       }
                     >
                       {source.state === "active" ? "启用" : "已暂停"}
@@ -266,12 +266,12 @@ export function SyncDialog({
                     >
                       {source.uri}
                     </span>
-                    <span className="font-mono text-[10px] text-faint/60">
+                    <span className="font-mono text-[10px] text-faint">
                       {INTERVALS.find((entry) => entry.id === source.interval)
                         ?.label ?? source.interval}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-[10px] text-faint/60">
+                  <p className="mt-0.5 text-[10px] text-faint">
                     {source.lastSyncStatus
                       ? `上次同步：${source.lastSyncAt ?? "—"} · ${source.lastSyncStatus}`
                       : "尚未同步过。"}

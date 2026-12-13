@@ -189,7 +189,7 @@ export function GraphBrowseDialog({
                       {entity.type}
                     </span>
                   ) : null}
-                  <span className="ml-1.5 font-mono text-[10px] text-faint/70">
+                  <span className="ml-1.5 font-mono text-[10px] text-faint">
                     {entity.relationCount} 条关系
                   </span>
                 </UiButton>
@@ -219,7 +219,7 @@ export function GraphBrowseDialog({
               「{selected.name}」的关系（仅显示本知识库范围内可授权的关系）
             </p>
             {loading === "relations" && relations.length === 0 ? (
-              <p className="mt-2 text-xs text-faint/70">
+              <p className="mt-2 text-xs text-faint">
                 正在读取关系…
               </p>
             ) : relations.length === 0 ? (
@@ -244,7 +244,7 @@ export function GraphBrowseDialog({
                         {relation.targetName}
                       </span>
                       <span
-                        className="font-mono text-[10px] text-faint/70"
+                        className="font-mono text-[10px] text-faint"
                         title="关系权重"
                       >
                         w={relation.weight.toFixed(2)}
@@ -271,7 +271,7 @@ export function GraphBrowseDialog({
                           <span
                             key={`${item.documentId}\0${item.chunkId}`}
                             title="该溯源记录无法解析到当前授权范围内的文档版本"
-                            className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-faint/70"
+                            className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-faint"
                           >
                             溯源不可用
                           </span>

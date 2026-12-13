@@ -183,7 +183,7 @@ function SidebarShell({
   className,
   children,
   ...props
-}: React.ComponentProps<"div"> & {
+}: React.ComponentProps<"aside"> & {
   side?: "left" | "right"
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
@@ -217,7 +217,7 @@ function SidebarShell({
           "group-data-[collapsible=icon]:w-(--sidebar-width-icon)",
         )}
       />
-      <div
+      <aside
         data-slot="sidebar-container"
         data-side={side}
         className={cn(
@@ -233,7 +233,7 @@ function SidebarShell({
         >
           {children}
         </div>
-      </div>
+      </aside>
     </div>
   )
 }
