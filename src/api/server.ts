@@ -437,6 +437,9 @@ export function createApp(options: {
         (options.config ?? loadConfig()).openaiChatModel) : undefined,
     })
   )
+  if (options.managementAccessMiddleware) {
+    app.use("/api/sync-data-sources", options.managementAccessMiddleware)
+  }
   // Ticket 39 (SYNC-01A): the URL/sitemap sync data-source surface. Same
   // chat-scope identity middleware; admin gate + KB ownership in-handler.
   // Manual syncs reuse the safe fetchers and the normal ingestion lifecycle.
@@ -465,11 +468,6 @@ export function createApp(options: {
     // Log files are server-host internals: identity first, then the router's
     // own admin check. The opener never accepts a client path.
     app.use("/api/logs", options.managementAccessMiddleware)
-    // AC-01: source sync is a backend-owned surface. The /api/sync-data-sources
-    // prefix has no other identity gate — without this mount an enforced-mode
-    // request would reach the handlers and fall back to the deterministic
-    // single-tenant operator. The router's operator check stays authoritative.
-    app.use("/api/sync-data-sources", options.managementAccessMiddleware)
     // AC-03 (admin console): the operator's user-management surface. Identity
     // first; the router's shared operator guard answers 403 for everyone else.
     app.use("/api/admin", options.managementAccessMiddleware)

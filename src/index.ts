@@ -193,7 +193,10 @@ async function main() {
   }
   let identityAdapter: IdentityAdapter | undefined
   if (cfg.accessMode === "enforced") {
-    identityAdapter = new JoseIdentityAdapter({ config: oidcConfig })
+    identityAdapter = new JoseIdentityAdapter({
+      config: oidcConfig,
+      ...(cfg.demoOidc ? { localAdminId: cfg.adminLoginId } : {}),
+    })
   }
 
   // Ticket 05 P4 + P5.2: startup fail-closed gate. Enforced mode without a
