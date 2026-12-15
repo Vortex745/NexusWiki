@@ -90,6 +90,11 @@ import {
   resolveToolApplicability,
   toolToSearchOptions,
 } from "../retrieval/tool_selector"
+import {
+  classifyRetrievalIntent,
+  type RetrievalIntentPolicy,
+} from "../retrieval/intent_router"
+import type { RetrievalScope } from "../types/retrieval_scope"
 import type { Validator } from "../critic/validator/interface"
 import { bindAnswerBasis } from "./answer_basis"
 import type { RePlanner } from "../critic/replanner/interface"
@@ -220,6 +225,11 @@ export interface SimpleKnowledgeMastraRunnerDeps {
    * compat with pre-Ticket 07 callers).
    */
   toolSelector?: ToolSelector
+  intentPolicy?: RetrievalIntentPolicy
+  hasEligiblePageIndexTrees?: (
+    accessContext: AccessContext,
+    retrievalScope?: RetrievalScope
+  ) => boolean
   /**
    * Ticket 61/04: LLM-backed Evidence-Context compressor. Optional — when
    * absent, the deterministic assembler output is used as-is.
@@ -451,6 +461,8 @@ export function createSimpleKnowledgeMastraRunner(
     replanner,
     streamAnswerDraft,
     toolSelector,
+    intentPolicy,
+    hasEligiblePageIndexTrees,
     compressor,
     conversationStore,
     contextualizer,
@@ -586,7 +598,38 @@ export function createSimpleKnowledgeMastraRunner(
       ...(contextualizationUsage ? { contextualizationUsage } : {}),
       ...(contextualizationDurationMs != null ? { contextualizationDurationMs } : {}),
     })
-    if (toolSelector && input.retrievalMode !== "sag") {
+    if (intentPolicy?.mode === "intent" && input.retrievalMode !== "sag") {
+      const hasTrees = hasEligiblePageIndexTrees
+        ? hasEligiblePageIndexTrees(accessContext, retrievalScope)
+        : undefined
+      const intentDecision = classifyRetrievalIntent(contextualizedQuery, intentPolicy, {
+        ...(hasTrees !== undefined ? { hasEligiblePageIndexTrees: hasTrees } : {}),
+        ...(preparedRoute?.routeTrace.routingModel?.intentSignals
+          ? { jevSignals: preparedRoute.routeTrace.routingModel.intentSignals }
+          : {}),
+      })
+      if (intentDecision.target === "graph_delegate" && toolSelector) {
+        const toolResult = await abortable(
+          toolSelector.selectTool({ text: contextualizedQuery }, signal),
+          signal
+        )
+        const applicable = resolveToolApplicability(toolResult.selection)
+        selectedTool = applicable.selection.tool
+        toolInputSummary = `${formatToolInputSummary(applicable.selection)}; ${intentDecision.reason}`
+        toolFallbackReason = applicable.reason ?? toolResult.fallbackReason
+        perQueryOptions = { ...perQueryOptions, ...toolToSearchOptions(applicable.selection) }
+      } else {
+        const chosenTool: RetrievalToolName = intentDecision.tool ?? "semantic_lexical_hybrid"
+        const rawSelection = { tool: chosenTool, args: { query: contextualizedQuery } }
+        const applicable = intentDecision.bypassApplicabilityGate
+          ? { selection: rawSelection, reason: undefined as string | undefined }
+          : resolveToolApplicability(rawSelection)
+        selectedTool = applicable.selection.tool
+        toolInputSummary = `${formatToolInputSummary(applicable.selection)}; ${intentDecision.reason}`
+        toolFallbackReason = applicable.reason
+        perQueryOptions = { ...perQueryOptions, ...toolToSearchOptions(applicable.selection) }
+      }
+    } else if (toolSelector && input.retrievalMode !== "sag") {
       const toolResult = await abortable(
         toolSelector.selectTool({ text: contextualizedQuery }, signal),
         signal

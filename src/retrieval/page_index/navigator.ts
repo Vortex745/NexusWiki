@@ -14,6 +14,8 @@ import type {
 
 export const DEFAULT_SHORTLIST_DOC_LIMIT = 6
 export const DEFAULT_NAVIGATION_OUTLINE_BUDGET = DEFAULT_OUTLINE_CHAR_BUDGET
+export const DEFAULT_NAVIGATION_LLM_TIMEOUT_MS = 2_500
+export const DEFAULT_NAVIGATION_LLM_MAX_TOKENS = 160
 const MAX_LLM_PAGE_SPAN = 12
 
 export interface NavigatePageIndexOptions {
@@ -21,6 +23,9 @@ export interface NavigatePageIndexOptions {
   eligibility?: PageIndexEligibilityQuery
   chatClient?: OpenAI
   chatModel?: string
+  allowLlm?: boolean
+  llmTimeoutMs?: number
+  llmMaxTokens?: number
   shortlistDocs?: number
   outlineCharBudget?: number
   signal?: AbortSignal
@@ -61,6 +66,96 @@ function dedupeNodes(nodes: readonly PageIndexNode[], limit: number): PageIndexN
     if (out.length >= limit) break
   }
   return out
+}
+
+function scoreNodeTokens(node: PageIndexNode, tokens: readonly string[]): number {
+  const titleLower = node.title.toLowerCase()
+  const keysLower = (node.keyItems ?? []).join(" ").toLowerCase()
+  const summaryLower = node.summary.toLowerCase()
+  let score = 0
+  for (const token of tokens) {
+    const needle = token.toLowerCase()
+    if (!needle) continue
+    if (titleLower.includes(needle)) score += 3
+    if (keysLower.includes(needle)) score += 2
+    if (summaryLower.includes(needle)) score += 1
+  }
+  return score
+}
+
+function collectChapterSubtreeMatches(
+  store: PageIndexReadStore,
+  chapterVariants: readonly string[],
+  contentTokens: readonly string[],
+  limit: number,
+  eligibility?: PageIndexEligibilityQuery
+): PageIndexNode[] {
+  const anchors = store.findNodesByTokens!(chapterVariants, Math.max(limit, 8), eligibility)
+  const matchedAnchors = anchors.filter((node) => {
+    const titleLower = node.title.toLowerCase()
+    return chapterVariants.some((variant) => titleLower.includes(variant.toLowerCase()))
+  })
+  if (matchedAnchors.length === 0) return []
+
+  const docIds = [...new Set(matchedAnchors.map((node) => node.documentId))]
+  const treeNodes = store.getTreesForDocuments!(docIds, eligibility)
+  const byDoc = new Map<string, PageIndexNode[]>()
+  for (const node of treeNodes) {
+    const list = byDoc.get(node.documentId)
+    if (list) list.push(node)
+    else byDoc.set(node.documentId, [node])
+  }
+
+  const subtreeNodes: PageIndexNode[] = []
+  const seenKey = new Set<string>()
+  for (const anchor of matchedAnchors) {
+    const docNodes = byDoc.get(anchor.documentId) ?? [anchor]
+    const byId = new Map<string, PageIndexNode>(docNodes.map((n) => [n.nodeId, n]))
+    const childrenByParent = new Map<string, PageIndexNode[]>()
+    for (const node of docNodes) {
+      if (!node.parentId) continue
+      const list = childrenByParent.get(node.parentId)
+      if (list) list.push(node)
+      else childrenByParent.set(node.parentId, [node])
+    }
+
+    const queue: PageIndexNode[] = [byId.get(anchor.nodeId) ?? anchor]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      const key = `${current.documentId}\0${current.nodeId}`
+      if (seenKey.has(key)) continue
+      seenKey.add(key)
+      subtreeNodes.push(current)
+      for (const childId of current.childIds) {
+        const child = byId.get(childId)
+        if (child) queue.push(child)
+      }
+      for (const child of childrenByParent.get(current.nodeId) ?? []) {
+        queue.push(child)
+      }
+    }
+  }
+
+  const scored = subtreeNodes
+    .map((node) => ({
+      node,
+      score: scoreNodeTokens(node, contentTokens),
+      isLeaf: node.childIds.length === 0 ? 1 : 0,
+      order: node.orderIndex ?? 0,
+    }))
+    .filter((entry) => entry.score > 0)
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.isLeaf - a.isLeaf ||
+      a.node.documentId.localeCompare(b.node.documentId) ||
+      a.order - b.order
+  )
+  return dedupeNodes(
+    scored.map((entry) => entry.node),
+    limit
+  )
 }
 
 function buildMultiDocOutlinePrompt(
@@ -221,7 +316,25 @@ export async function navigatePageIndex(
     }
   }
 
-  if (options.chatClient && options.chatModel) {
+  if (parsed.chapterSearchVariants.length > 0 && parsed.contentTokens.length > 0) {
+    const focused = collectChapterSubtreeMatches(
+      store,
+      parsed.chapterSearchVariants,
+      parsed.contentTokens,
+      limit,
+      eligibility
+    )
+    if (focused.length > 0) {
+      return {
+        tier: "tier1_chapter_focused",
+        nodes: focused,
+        pageRanges: [],
+        llmCalled: false,
+      }
+    }
+  }
+
+  if (options.allowLlm !== false && options.chatClient && options.chatModel) {
     signal?.throwIfAborted()
     const shortlistTokens = [...parsed.chapterSearchVariants, ...parsed.contentTokens]
     const shortlist = store.listEligibleDocuments!(
@@ -274,14 +387,29 @@ Reply strictly in JSON:
   ]
 }`
 
+      const timeoutMs = options.llmTimeoutMs ?? DEFAULT_NAVIGATION_LLM_TIMEOUT_MS
+      const maxTokens = options.llmMaxTokens ?? DEFAULT_NAVIGATION_LLM_MAX_TOKENS
+      const callController = new AbortController()
+      let timedOut = false
+      const onParentAbort = () => callController.abort(signal?.reason)
+      signal?.addEventListener("abort", onParentAbort, { once: true })
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true
+              callController.abort(new Error("PageIndex navigation LLM soft timeout"))
+            }, timeoutMs)
+          : undefined
+
       try {
         const completion = await options.chatClient.chat.completions.create(
           {
             model: options.chatModel,
             messages: [{ role: "user", content: prompt }],
             temperature: 0,
+            max_tokens: maxTokens,
           },
-          signal ? { signal } : undefined
+          { signal: callController.signal }
         )
         const reply = completion.choices?.[0]?.message?.content ?? ""
         const parsedReply = parseJsonObject(reply)
@@ -374,7 +502,11 @@ Reply strictly in JSON:
           }
         }
       } catch (error) {
-        if (signal?.aborted || isAbortError(error)) throw error
+        if (signal?.aborted) throw error
+        if (!timedOut && isAbortError(error)) throw error
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener("abort", onParentAbort)
       }
     }
   }

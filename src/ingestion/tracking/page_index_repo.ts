@@ -367,6 +367,21 @@ export class PageIndexRepository {
     }))
   }
 
+  hasEligibleDocuments(eligibility?: PageIndexNodeEligibility): boolean {
+    const conditions: string[] = ["1 = 1"]
+    const params: Array<string | number> = []
+    appendEligibilityClauses(conditions, params, eligibility)
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS found
+         FROM page_index_nodes
+         WHERE ${conditions.join(" AND ")}
+         LIMIT 1`
+      )
+      .get(...params) as { found?: number } | undefined
+    return row?.found === 1
+  }
+
   getTreesForDocuments(
     documentIds: readonly string[],
     eligibility?: PageIndexNodeEligibility

@@ -1,8 +1,16 @@
 import { choice, TypeSafeClient } from "@typesafe-ai/sdk"
 import { performance } from "node:perf_hooks"
 import { z } from "zod"
-import type { Query, RouterCallOptions, RouterDecision, TokenUsage, DecisionCallExecutor } from "../../types"
+import type {
+  DecisionCallExecutor,
+  Query,
+  RetrievalIntentSignals,
+  RouterCallOptions,
+  RouterDecision,
+  TokenUsage,
+} from "../../types"
 import { normalizeTypeSafeBaseUrl } from "../../typesafe/base_url"
+import { RETRIEVAL_INTENT_QUESTIONS } from "../intent_router"
 import { ROUTE_CLASSIFICATION_POLICY, ROUTE_CRITERIA } from "./route_policy"
 import type { Router } from "./interface"
 
@@ -27,9 +35,18 @@ const routeSchema = z.object({
   }
 })
 
+const noulSchema = z.object({
+  type: z.literal("noul"),
+  noul: probabilitySchema,
+})
+
 const routeResultSchema = z.object({
   model: z.string().min(1).max(128),
-  answers: z.object({ route: routeSchema }).strict(),
+  answers: z.object({
+    route: routeSchema,
+    wants_document_navigation: noulSchema.optional(),
+    wants_entity_relations: noulSchema.optional(),
+  }).strict(),
   usage: z.object({
     input_tokens: z.number().int().nonnegative().nullable(),
     output_tokens: z.number().int().nonnegative().nullable(),
@@ -59,6 +76,7 @@ export interface TypeSafeRouterOptions {
   timeoutMs: number
   execute: DecisionCallExecutor
   client?: TypeSafeClient
+  includeIntentSignals?: boolean
 }
 
 export class TypeSafeRouter implements Router {
@@ -66,6 +84,7 @@ export class TypeSafeRouter implements Router {
   private readonly model: string
   private readonly timeoutMs: number
   private readonly execute: DecisionCallExecutor
+  private readonly includeIntentSignals: boolean
 
   constructor(options: TypeSafeRouterOptions) {
     this.client = options.client ?? new TypeSafeClient({
@@ -79,14 +98,18 @@ export class TypeSafeRouter implements Router {
     this.model = options.model
     this.timeoutMs = options.timeoutMs
     this.execute = options.execute
+    this.includeIntentSignals = options.includeIntentSignals === true
   }
 
   async decide(query: Query, options?: RouterCallOptions): Promise<RouterDecision> {
     const startedAt = performance.now()
+    const questions = this.includeIntentSignals
+      ? { route: ROUTE_QUESTION, ...RETRIEVAL_INTENT_QUESTIONS }
+      : { route: ROUTE_QUESTION }
     const result = await this.execute(this.model, async (signal) => {
       const response = await this.client.systemOne({
         state: { query: query.text },
-        questions: { route: ROUTE_QUESTION },
+        questions,
         model: this.model,
       }, {
         signal,
@@ -102,6 +125,15 @@ export class TypeSafeRouter implements Router {
       throw new Error("TypeSafe provider returned invalid routing output")
     }
     const route = parsed.data.answers.route
+    const navAnswer = parsed.data.answers.wants_document_navigation
+    const relAnswer = parsed.data.answers.wants_entity_relations
+    const intentSignals: RetrievalIntentSignals | undefined =
+      this.includeIntentSignals && navAnswer && relAnswer
+        ? {
+            wantsDocumentNavigation: navAnswer.noul,
+            wantsEntityRelations: relAnswer.noul,
+          }
+        : undefined
     options?.onDecision?.({
       provider: "typesafe",
       modelId: this.model,
@@ -110,6 +142,7 @@ export class TypeSafeRouter implements Router {
       confidence: route.confidence,
       usage: result.usage ?? mapUsage(parsed.data.usage),
       durationMs: performance.now() - startedAt,
+      ...(intentSignals ? { intentSignals } : {}),
     })
     return route.choice
   }

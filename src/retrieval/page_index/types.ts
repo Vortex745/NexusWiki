@@ -54,6 +54,7 @@ export type PageIndexNavigationTier =
   | "tier1_pages"
   | "tier1_toc"
   | "tier1_chapter"
+  | "tier1_chapter_focused"
   | "tier2_llm"
   | "tier3_fallback"
 

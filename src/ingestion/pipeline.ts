@@ -37,6 +37,10 @@ import { findOversizedChunks, resolveEmbeddingLimits } from "./limits"
 import type { TracingRuntime } from "../tracing/contract"
 import { DOCREADER_UPSTREAM_SHA } from "./parser/docreader_pdf_types"
 import { buildAndSummarizePageIndex } from "./page_index_builder"
+import {
+  formatAdmissionMetadata,
+  resolveConfiguredPageIndexAdmissionPolicy,
+} from "./page_index"
 import type { DB } from "./tracking/db"
 import { DocumentRepo } from "./tracking/doc_repo"
 import { PageIndexRepository } from "./tracking/page_index_repo"
@@ -522,20 +526,24 @@ export class PipelineStageRunner implements IngestionStageRunner {
             parserConfigVersion: parserConfigFingerprint(usedParser, parserRoute),
           }
         },
-        (result) => ({
-          chunkCount: result.chunks.length,
-          chunkIds: result.chunks.map((chunk) => chunk.id),
-          totalChars: result.chunks.reduce((sum, chunk) => sum + chunk.content.length, 0),
-          ...(result.parser
-            ? {
-                parser: result.parser,
-                parserReason: result.parserReason,
-                normalizedBlockCount: result.blocks.length,
-                normalizedBlockTypes: result.blocks.map((block) => block.type),
-                provenance: result.blocks[0]?.provenance ?? null,
-              }
-            : {}),
-        })
+        (result) => {
+          const indexable = result.chunks.filter((chunk) => chunk.metadata.kind !== "parent")
+          const measured = indexable.length > 0 ? indexable : result.chunks
+          return {
+            chunkCount: result.chunks.length,
+            chunkIds: result.chunks.map((chunk) => chunk.id),
+            totalChars: measured.reduce((sum, chunk) => sum + chunk.content.length, 0),
+            ...(result.parser
+              ? {
+                  parser: result.parser,
+                  parserReason: result.parserReason,
+                  normalizedBlockCount: result.blocks.length,
+                  normalizedBlockTypes: result.blocks.map((block) => block.type),
+                  provenance: result.blocks[0]?.provenance ?? null,
+                }
+              : {}),
+          }
+        }
       )
       const chunks = chunkResult.chunks
       const indexChunks = chunks.filter((chunk) => chunk.metadata.kind !== "parent")
@@ -596,17 +604,42 @@ export class PipelineStageRunner implements IngestionStageRunner {
             allowedGroups: document.allowedGroups,
             knowledgeBaseId: document.knowledgeBaseId,
           }, execution.signal)
+          const admissionPolicy = resolveConfiguredPageIndexAdmissionPolicy()
           const pageIndex = await buildAndSummarizePageIndex(document, chunks, {
             rawExtraction: chunkResult.rawExtraction,
             tenantId: document.tenantId,
+            ...(admissionPolicy ? { admissionPolicy } : {}),
             signal: execution.signal,
           })
+          const pageIndexRepo = new PageIndexRepository(this.db)
           if (pageIndex.nodes.length > 0) {
-            new PageIndexRepository(this.db).replaceNodes(document.id, pageIndex.nodes, {
+            pageIndexRepo.replaceNodes(document.id, pageIndex.nodes, {
               tenantId: document.tenantId,
               allowedGroups: document.allowedGroups,
               knowledgeBaseId: document.knowledgeBaseId,
             })
+          } else if (pageIndex.admission?.decision === "rag_only") {
+            pageIndexRepo.replaceNodes(document.id, [], {
+              tenantId: document.tenantId,
+              allowedGroups: document.allowedGroups,
+              knowledgeBaseId: document.knowledgeBaseId,
+            })
+          }
+          if (pageIndex.admission && this.documentRepo.exists(document.id)) {
+            const existingSystem = document.metadata.system
+            const system =
+              existingSystem && typeof existingSystem === "object" && !Array.isArray(existingSystem)
+                ? (existingSystem as Record<string, unknown>)
+                : {}
+            const nextMetadata = {
+              ...document.metadata,
+              system: {
+                ...system,
+                pageIndexAdmission: formatAdmissionMetadata(pageIndex.admission),
+              },
+            }
+            document.metadata = nextMetadata
+            this.documentRepo.updateMetadata(document.id, nextMetadata)
           }
           return { chunks, metrics: metrics ?? null }
         },

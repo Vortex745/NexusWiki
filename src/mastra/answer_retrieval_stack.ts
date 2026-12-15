@@ -125,6 +125,9 @@ export function createAnswerRetrievalStack(
             pageIndexChatModel: cfg.openaiChatModel,
           }
         : {}),
+      ...(cfg.pageIndexLlmTimeoutMs !== undefined
+        ? { pageIndexLlmTimeoutMs: cfg.pageIndexLlmTimeoutMs }
+        : {}),
       ...(reranker ? { reranker } : {}),
     })
   // Ticket 19 (AST-01B): the rerank-free variant — an assistant whose
@@ -155,6 +158,9 @@ export function createAnswerRetrievalStack(
               pageIndexChatClient: context.chatClient,
               pageIndexChatModel: cfg.openaiChatModel,
             }
+          : {}),
+        ...(cfg.pageIndexLlmTimeoutMs !== undefined
+          ? { pageIndexLlmTimeoutMs: cfg.pageIndexLlmTimeoutMs }
           : {}),
       })
   const searcherOperationsFor = (assistant?: AssistantRunSnapshot) =>

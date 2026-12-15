@@ -298,7 +298,14 @@ export interface SearchOperations {
   vectorSearch(query: Query, topK: number, hypothesis?: string, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   bm25Search(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   graphSearch(query: Query, topK: number, seeds?: string[], accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
-  pageIndexSearch(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
+  pageIndexSearch(
+    query: Query,
+    topK: number,
+    accessContext?: AccessContext,
+    retrievalScope?: RetrievalScope,
+    signal?: AbortSignal,
+    options?: { allowLlm?: boolean }
+  ): Promise<RetrievalResult[]>
   rerank(query: string, results: RetrievalResult[], signal?: AbortSignal): Promise<RetrievalResult[]>
   loadParents(identities: Array<{ documentId: string; id: string }>, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<Chunk[]>
 }
@@ -330,6 +337,7 @@ export interface RuntimeSearchDependencies {
   /** Optional tenant-scoped, budget-tracked chat client for Tier-2 PageIndex tree navigation. */
   pageIndexChatClient?: OpenAI
   pageIndexChatModel?: string
+  pageIndexLlmTimeoutMs?: number
 }
 
 export class RuntimeSearchOperations implements SearchOperations {
@@ -635,7 +643,14 @@ export class RuntimeSearchOperations implements SearchOperations {
     }
   }
 
-  async pageIndexSearch(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]> {
+  async pageIndexSearch(
+    query: Query,
+    topK: number,
+    accessContext?: AccessContext,
+    retrievalScope?: RetrievalScope,
+    signal?: AbortSignal,
+    options?: { allowLlm?: boolean }
+  ): Promise<RetrievalResult[]> {
     // Ticket 06 (KB-03B): an explicit empty scope means "no knowledge
     // context" — no node lookup, no ES query.
     if (hasNoKnowledgeContext(retrievalScope)) return []
@@ -645,6 +660,10 @@ export class RuntimeSearchOperations implements SearchOperations {
     const navigation = await navigatePageIndex(repo, query.text, {
       limit: PAGE_INDEX_NODE_LIMIT,
       eligibility,
+      ...(options?.allowLlm !== undefined ? { allowLlm: options.allowLlm } : {}),
+      ...(this.dependencies.pageIndexLlmTimeoutMs !== undefined
+        ? { llmTimeoutMs: this.dependencies.pageIndexLlmTimeoutMs }
+        : {}),
       ...(this.dependencies.pageIndexChatClient && this.dependencies.pageIndexChatModel
         ? {
             chatClient: this.dependencies.pageIndexChatClient,
@@ -1152,7 +1171,15 @@ export class SearcherImpl implements Searcher {
       },
       {
         name: "pageIndex",
-        run: () => this.operations.pageIndexSearch(query, CHANNEL_TOP_K, accessContext, retrievalScope, signal),
+        run: () =>
+          this.operations.pageIndexSearch(
+            query,
+            CHANNEL_TOP_K,
+            accessContext,
+            retrievalScope,
+            signal,
+            { allowLlm: selectedChannels.length === 1 }
+          ),
       },
     ]
     const selectedRunners = allChannelRunners.filter(({ name }) => selectedSet.has(name))

@@ -162,6 +162,7 @@ export async function createAnswerRouteStack(
     baseURL: string
     model: string
     timeoutMs: number
+    includeIntentSignals: boolean
     router: TypeSafeRouter
   } | null = null
   const router: Router = {
@@ -172,17 +173,27 @@ export async function createAnswerRouteStack(
       const baseURL = cfg.typesafeBaseUrl ?? "https://api.typesafe.ai"
       const model = cfg.typesafeModel ?? "jev-latest"
       const timeoutMs = cfg.decisionRequestTimeoutMs ?? 10_000
+      const includeIntentSignals = cfg.retrievalIntentMode === "intent"
       if (
         !typesafeRouter || typesafeRouter.apiKey !== apiKey ||
         typesafeRouter.baseURL !== baseURL || typesafeRouter.model !== model ||
-        typesafeRouter.timeoutMs !== timeoutMs
+        typesafeRouter.timeoutMs !== timeoutMs ||
+        typesafeRouter.includeIntentSignals !== includeIntentSignals
       ) {
         typesafeRouter = {
           apiKey,
           baseURL,
           model,
           timeoutMs,
-          router: new TypeSafeRouter({ apiKey, baseURL, model, timeoutMs, execute: executeDecisionCall }),
+          includeIntentSignals,
+          router: new TypeSafeRouter({
+            apiKey,
+            baseURL,
+            model,
+            timeoutMs,
+            includeIntentSignals,
+            execute: executeDecisionCall,
+          }),
         }
       }
       return typesafeRouter.router.decide(query, options)
@@ -216,6 +227,22 @@ export async function createAnswerRouteStack(
   // handoff, and summarization components (production implementations).
   const answerModel = new OpenAIAnswerModel(chatClient, cfg.openaiChatModel)
   const contextualizer = new ContextualizerImpl(chatClient, cfg.openaiChatModel)
+  const intentPolicy =
+    cfg.retrievalIntentMode === "intent"
+      ? {
+          mode: "intent" as const,
+          ...(cfg.retrievalPageIndexKeywords?.length
+            ? { pageIndexKeywords: cfg.retrievalPageIndexKeywords }
+            : {}),
+          ...(cfg.retrievalRagKeywords?.length
+            ? { ragKeywords: cfg.retrievalRagKeywords }
+            : {}),
+          ...(cfg.retrievalGraphKeywords?.length
+            ? { graphKeywords: cfg.retrievalGraphKeywords }
+            : {}),
+        }
+      : undefined
+  const pageIndexAvailability = intentPolicy ? new PageIndexRepository(db) : undefined
   const simpleRunner = createSimpleKnowledgeMastraRunner({
     router,
     createSearcher,
@@ -225,6 +252,18 @@ export async function createAnswerRouteStack(
     streamAnswerDraft: (messages: AgentMessage[], signal: AbortSignal, options) =>
       answerModel.stream(messages, signal, options),
     toolSelector: new ToolSelectorImpl(chatClient, cfg.openaiChatModel),
+    ...(intentPolicy
+      ? {
+          intentPolicy,
+          hasEligiblePageIndexTrees: (accessContext, retrievalScope) =>
+            pageIndexAvailability!.hasEligibleDocuments({
+              tenantId: accessContext.tenantId,
+              callerGroups: accessContext.groups,
+              ...(retrievalScope ? { knowledgeBaseIds: retrievalScope.knowledgeBaseIds } : {}),
+              restrictToActiveDocumentVersions: true,
+            }),
+        }
+      : {}),
     conversationStore,
     contextualizer,
     summarizer,

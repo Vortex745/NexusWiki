@@ -8,6 +8,11 @@ export interface TokenUsage {
   totalTokens: number
 }
 
+export interface RetrievalIntentSignals {
+  wantsDocumentNavigation: number
+  wantsEntityRelations: number
+}
+
 /** Safe, per-call routing metadata; never stores the query or credentials. */
 export interface RoutingModelDetails {
   provider: "chat" | "typesafe" | "clef"
@@ -17,6 +22,7 @@ export interface RoutingModelDetails {
   confidence: number
   usage: TokenUsage
   durationMs: number
+  intentSignals?: RetrievalIntentSignals
 }
 
 export interface RouterCallOptions {
