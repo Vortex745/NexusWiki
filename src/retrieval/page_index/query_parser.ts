@@ -1,3 +1,5 @@
+import { getBareLeadingSectionRef } from "../section_intent"
+
 const CN_DIGITS: Record<string, number> = {
   零: 0,
   一: 1,
@@ -35,9 +37,8 @@ const PAGE_RANGE_EN_RE =
   /\b(?:pages?|pp?\.?)\s*(\d+)(?:\s*[-–~to]+\s*(\d+))?\b/gi
 const CHAPTER_CN_RE = /第\s*([0-9一二两三四五六七八九十百]+)\s*(章|节|部分|篇|条)/g
 const CHAPTER_EN_RE = /\b(chapter|section|part|appendix)\s+([0-9]+(?:\.[0-9]+)*|[ivxlcdm]+)\b/gi
-const SECTION_NUM_RE = /(?:^|[\s(（【[])(\d+\.\d+(?:\.\d+)?)(?=$|[\s,，。.)）】\]])/g
 const CN_FILLER_RE =
-  /(?:请帮我|帮我|请问|请看|查看|看看|列出|列一下|展示|告诉我|讲了什么|说了什么|写了什么|是什么|有哪些|的内容|内容|介绍|说明|一下|里面|当中|中|里|的|了|吗|呢|啊|吧)/g
+  /(?:请帮我|帮我|请问|请看|查看|看看|列出|列一下|展示|告诉我|讲了什么|说了什么|写了什么|是什么|有哪些|的内容|内容|介绍|说明|一下|关于|里面|当中|中|里|的|了|吗|呢|啊|吧|和|与|及)/g
 const EN_FILLER_RE =
   /\b(?:what|does|show|me|the|is|are|on|in|of|for|about|tell|list|give|summary|details|overview|please|can|you|document|file)\b/gi
 
@@ -106,6 +107,8 @@ function buildChapterVariants(num: number | null, unit: string, rawRef: string):
 export function extractSearchTokens(text: string): string[] {
   const tokens: string[] = []
   const cleaned = text
+    .replace(/([\u3400-\u9fff\uf900-\ufaff])([a-zA-Z0-9])/g, "$1 $2")
+    .replace(/([a-zA-Z0-9])([\u3400-\u9fff\uf900-\ufaff])/g, "$1 $2")
     .replace(CN_FILLER_RE, " ")
     .replace(EN_FILLER_RE, " ")
     .replace(/[\s,，。！？?!:：;；/\\()（）【】[\]《》"'`\-—]+/g, " ")
@@ -126,7 +129,7 @@ export function extractSearchTokens(text: string): string[] {
       tokens.push(lower)
     }
   }
-  return [...new Set(tokens)].slice(0, 8)
+  return [...new Set(tokens)].slice(0, 10)
 }
 
 export function parsePageIndexQuery(text: string): ParsedPageIndexQuery {
@@ -168,9 +171,9 @@ export function parsePageIndexQuery(text: string): ParsedPageIndexQuery {
     remainder = remainder.replace(match[0], " ")
   }
 
-  SECTION_NUM_RE.lastIndex = 0
-  for (const match of text.matchAll(SECTION_NUM_RE)) {
-    const ref = match[1]
+  const bareLeadingSectionRef = getBareLeadingSectionRef(text)
+  if (bareLeadingSectionRef) {
+    const ref = bareLeadingSectionRef
     chapterRefs.push(ref)
     variantSet.add(ref)
     remainder = remainder.replace(ref, " ")

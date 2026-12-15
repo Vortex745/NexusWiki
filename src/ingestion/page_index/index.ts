@@ -1,5 +1,11 @@
 import type { Chunk, Document, PageIndexNode } from "../../types"
 import {
+  resolvePageIndexAdmission,
+  type PageIndexAdmissionPolicy,
+  type PageIndexAdmissionResult,
+  type PageIndexTypeSafeTarget,
+} from "./admission"
+import {
   extractPdfBookmarks,
   looksLikePdfBuffer,
   parseOutlineFromRawExtraction,
@@ -14,6 +20,7 @@ import {
 } from "./summarizer"
 import { buildPageIndexTree, type BuildPageIndexOptions } from "./tree_builder"
 
+export * from "./admission"
 export * from "./pdf_bookmarks"
 export * from "./tree_optimize"
 export * from "./tree_builder"
@@ -26,11 +33,14 @@ export interface BuildAndSummarizeOptions extends BuildPageIndexOptions, Summari
   pdfExtractOptions?: ExtractPdfBookmarksOptions
   skipBookmarkExtraction?: boolean
   skipSummaries?: boolean
+  admissionPolicy?: PageIndexAdmissionPolicy
+  typesafe?: PageIndexTypeSafeTarget | null
 }
 
 export interface BuildAndSummarizeResult {
   nodes: PageIndexNode[]
   stats: SummarizeTreeStats | null
+  admission?: PageIndexAdmissionResult
 }
 
 export async function buildAndSummarizePageIndex(
@@ -47,12 +57,35 @@ export async function buildAndSummarizePageIndex(
       bookmarks = parsedFromRaw.outline
       pageCount = Math.max(pageCount, parsedFromRaw.pageCount)
     } else if (looksLikePdfBuffer(doc.rawContent)) {
-      const extracted = await extractPdfBookmarks(doc.rawContent!, {
-        ...options.pdfExtractOptions,
-        signal: options.signal,
-      })
-      if (extracted.outline.length > 0) bookmarks = extracted.outline
-      pageCount = Math.max(pageCount, extracted.pageCount)
+      const childChars = chunks
+        .filter((chunk) => chunk.metadata.kind !== "parent")
+        .reduce((sum, chunk) => sum + chunk.content.trim().length, 0)
+      const minChars = options.admissionPolicy?.minChars
+      const skipSmallPdfOutline =
+        minChars !== undefined && minChars > 0 && childChars > 0 && childChars < minChars
+      if (!skipSmallPdfOutline) {
+        const extracted = await extractPdfBookmarks(doc.rawContent!, {
+          ...options.pdfExtractOptions,
+          signal: options.signal,
+        })
+        if (extracted.outline.length > 0) bookmarks = extracted.outline
+        pageCount = Math.max(pageCount, extracted.pageCount)
+      }
+    }
+  }
+
+  let admission: PageIndexAdmissionResult | undefined
+  if (options.admissionPolicy) {
+    admission = await resolvePageIndexAdmission(doc, chunks, {
+      bookmarks,
+      pageCount: pageCount > 0 ? pageCount : undefined,
+      policy: options.admissionPolicy,
+      tenantId: options.tenantId ?? doc.tenantId,
+      typesafe: options.typesafe,
+      signal: options.signal,
+    })
+    if (admission.decision === "rag_only") {
+      return { nodes: [], stats: null, admission }
     }
   }
 
@@ -63,7 +96,7 @@ export async function buildAndSummarizePageIndex(
   })
 
   if (built.nodes.length === 0 || options.skipSummaries) {
-    return { nodes: built.nodes, stats: null }
+    return { nodes: built.nodes, stats: null, ...(admission ? { admission } : {}) }
   }
 
   const stats = await summarizeMutableTree(built.roots, built.pageTexts, {
@@ -78,5 +111,6 @@ export async function buildAndSummarizePageIndex(
   return {
     nodes: applySummariesToNodes(built.roots, built.nodes),
     stats,
+    ...(admission ? { admission } : {}),
   }
 }

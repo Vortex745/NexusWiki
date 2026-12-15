@@ -131,6 +131,9 @@ export class WorkspaceAnswerEntries {
       activeVersionRepo: new ActiveVersionRepository(db),
       pageIndexChatClient: chatClient,
       pageIndexChatModel: config.openaiChatModel,
+      ...(config.pageIndexLlmTimeoutMs !== undefined
+        ? { pageIndexLlmTimeoutMs: config.pageIndexLlmTimeoutMs }
+        : {}),
       ...(reranker ? { reranker } : {}),
     })
 
