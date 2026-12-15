@@ -33,7 +33,6 @@ export const DEFAULT_INTENT_RELATION_THRESHOLD = 0.7
 const UNCERTAIN_LOWER_BOUND = 0.3
 
 const CN_NUMERAL_PAGE_RE = /第\s*[零一二两三四五六七八九十百]+\s*页/
-const EXPLICIT_SECTION_NUM_RE = /(?:^|[\s(（【[])\d+\.\d+(?:\.\d+)?(?=$|[\s,，。.)）】\]])/
 const GRAPH_RELATION_RE =
   /关系|关联|上下游|依赖|图谱|谁负责|汇报关系|所属|链路|路径|\b(?:relationship|connected\s+to|depends\s+on|reports\s+to|upstream|downstream)\b/i
 
@@ -89,9 +88,7 @@ function matchPattern(text: string, patterns?: readonly RegExp[]): string | unde
 
 function hasExplicitHierarchicalIntent(queryText: string): boolean {
   return (
-    hasHierarchicalNavigationIntent(queryText) ||
-    CN_NUMERAL_PAGE_RE.test(queryText) ||
-    EXPLICIT_SECTION_NUM_RE.test(queryText)
+    hasHierarchicalNavigationIntent(queryText) || CN_NUMERAL_PAGE_RE.test(queryText)
   )
 }
 

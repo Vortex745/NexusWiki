@@ -1,6 +1,7 @@
 import type OpenAI from "openai"
 import type { Query } from "../types"
 import type { SearchOptions } from "./search/interface"
+import { getBareLeadingSectionRef } from "./section_intent"
 
 /**
  * Ticket 07 — Add single-round retrieval tool choice.
@@ -240,7 +241,8 @@ const HIERARCHICAL_NAVIGATION_PATTERNS: RegExp[] = [
 ]
 
 export function hasHierarchicalNavigationIntent(text: string): boolean {
-  return HIERARCHICAL_NAVIGATION_PATTERNS.some((pattern) => pattern.test(text))
+  return HIERARCHICAL_NAVIGATION_PATTERNS.some((pattern) => pattern.test(text)) ||
+    getBareLeadingSectionRef(text) !== undefined
 }
 
 /** The bounded reason recorded when an inapplicable PageIndex pick is replaced. */

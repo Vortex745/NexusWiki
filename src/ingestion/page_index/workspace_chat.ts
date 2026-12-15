@@ -93,11 +93,12 @@ export function createWorkspacePageIndexTypeSafeResolver(
 
   return (tenantId?: string): PageIndexTypeSafeTarget | null => {
     const resolvedTenant = tenantId?.trim() || "default"
+    const enabled =
+      deps.profiles.list(resolvedTenant).find((profile) => profile.id === "typesafe")?.enabled ===
+      true
+    if (!enabled) return null
+
     if (deps.profiles.isWorkspace(resolvedTenant)) {
-      const enabled =
-        deps.profiles.list(resolvedTenant).find((profile) => profile.id === "typesafe")?.enabled ===
-        true
-      if (!enabled) return null
       const creds = deps.profiles.credentials(resolvedTenant, "typesafe")
       const apiKey = creds.apiKey.trim()
       const model = creds.model.trim() || "jev-latest"
