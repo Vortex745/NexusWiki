@@ -25,10 +25,12 @@ import type { AccessContext, IdentityAdapter } from "../access/context"
 import type { OidcConfig } from "./oidc_config"
 import type { JwtClaims } from "./claims"
 import { accessContextFromClaims, extractBearerToken } from "./adapter"
+import { normalizeLocalId } from "./local_users"
 
 export interface JoseIdentityAdapterOptions {
   /** The loaded OIDC config (noop / fail_closed / active). */
   config: OidcConfig
+  localAdminId?: string
   /**
    * Optional jose `createRemoteJWKSet` options (cooldownDuration,
    * cacheMaxAge, timeoutDuration) — only used in `active` config.
@@ -59,10 +61,12 @@ export interface JoseIdentityAdapterOptions {
  */
 export class JoseIdentityAdapter implements IdentityAdapter {
   private readonly config: OidcConfig
+  private readonly localAdminId?: string
   private readonly remoteJWKS?: ReturnType<typeof createRemoteJWKSet>
 
   constructor(options: JoseIdentityAdapterOptions) {
     this.config = options.config
+    this.localAdminId = options.localAdminId === undefined ? undefined : normalizeLocalId(options.localAdminId)
     if (options.config.kind === "active") {
       this.remoteJWKS = createRemoteJWKSet(
         new URL(options.config.jwksEndpoint),
@@ -88,10 +92,13 @@ export class JoseIdentityAdapter implements IdentityAdapter {
         clockTolerance: `${this.config.clockSkewSeconds}s`,
       })
       // Construct AccessContext ONLY from the verified payload.
-      return accessContextFromClaims(
+      const context = accessContextFromClaims(
         payload as JwtClaims,
         this.config.claimMapping,
       )
+      if (context?.operator && this.localAdminId !== undefined &&
+          normalizeLocalId(context.displayName ?? "") !== this.localAdminId) return null
+      return context
     } catch {
       // Fail-closed: malformed token, unknown key, invalid signature,
       // JWKS outage beyond bounded cache behavior, claim mismatch,

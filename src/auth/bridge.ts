@@ -147,6 +147,22 @@ async function ensureAdmin(
 ): Promise<void> {
   const idKey = normalizeLocalId(adminId)
   const now = new Date()
+  const administrators = db
+    .select({ id: user.id, identityKey: user.identityKey })
+    .from(user)
+    .where(eq(user.isAdmin, true))
+    .all()
+  for (const administrator of administrators) {
+    if (administrator.identityKey === idKey) continue
+    db.update(user)
+      .set({
+        isAdmin: false,
+        tenantId: localWorkspaceTenantId(`user:${administrator.identityKey}`),
+        updatedAt: now,
+      })
+      .where(eq(user.id, administrator.id))
+      .run()
+  }
   const existing = directory.findByIdentity(idKey)
   if (!existing) {
     const id = randomUUID()

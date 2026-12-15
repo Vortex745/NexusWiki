@@ -33,8 +33,8 @@ export interface AccessContext {
    * carries the flag through its groups (the demo-admins group for local
    * sign-in). Absent/undefined reads as NOT an operator, so a hand-built
    * context fails closed instead of silently widening the admin console.
-   * This is a separate axis from `scopes`/`role`: registered users keep the
-   * platform `admin` scope and still do not become operators.
+   * Capability scopes are separate from operator identity. Registered users
+   * keep the platform `admin` scope for tenant operations.
    */
   operator?: boolean
 }
@@ -65,16 +65,13 @@ export function singleTenantAccessContext(): AccessContext {
 }
 
 /**
- * Ticket 01 (IAM-01): the coarse role the UI and the demo sign-in flow reason
- * about. It is DERIVED from the granted scopes — `admin` is the only scope
- * that unlocks mutations, so it is the only role distinction the server
- * makes. Finer distinctions (technical reader vs policy reader) are carried
- * by `groups`, which is the isolation axis.
+ * The public account role identifies deployment administrators. It follows
+ * operator identity independently of the scopes granted for tenant operations.
  */
 export type AccessRole = "admin" | "reader"
 
 export function accessRole(context: AccessContext): AccessRole {
-  return context.scopes.includes("admin") ? "admin" : "reader"
+  return context.operator === true ? "admin" : "reader"
 }
 
 export type AccessContextOptions =
