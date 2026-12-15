@@ -67,6 +67,9 @@ export interface Wikilink {
   }>
 }
 
+export type PageIndexSummaryKind = "raw_leaf" | "llm" | "excerpt"
+export type PageIndexTocSource = "headings" | "bookmarks" | "hybrid" | "pages"
+
 export interface PageIndexNode {
   documentId: string
   nodeId: string
@@ -78,6 +81,10 @@ export interface PageIndexNode {
   parentId: string | null
   childIds: string[]
   linkedChunkIds: string[]
+  orderIndex?: number
+  keyItems?: string[]
+  tocSource?: PageIndexTocSource
+  summaryKind?: PageIndexSummaryKind
   /**
    * Ticket 06 P3: access metadata inherited from the Document at insert time.
    * Optional on the type so existing test mocks don't break; the SQLite row

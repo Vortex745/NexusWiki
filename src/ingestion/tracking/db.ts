@@ -118,6 +118,10 @@ const SCHEMA = [
     tenant_id TEXT NOT NULL DEFAULT 'default',
     allowed_groups TEXT NOT NULL DEFAULT '[]',
     knowledge_base_id TEXT NOT NULL DEFAULT '',
+    order_index INTEGER NOT NULL DEFAULT 0,
+    key_items TEXT NOT NULL DEFAULT '[]',
+    toc_source TEXT NOT NULL DEFAULT 'headings',
+    summary_kind TEXT NOT NULL DEFAULT 'excerpt',
     PRIMARY KEY (document_id, node_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_page_index_doc ON page_index_nodes(document_id)`,
@@ -852,6 +856,30 @@ export function openDb(dbPath?: string): DB {
   if (!pageIndexColumns.some(({ name }) => name === "knowledge_base_id")) {
     db.exec("ALTER TABLE page_index_nodes ADD COLUMN knowledge_base_id TEXT NOT NULL DEFAULT ''")
   }
+  if (!pageIndexColumns.some(({ name }) => name === "order_index")) {
+    db.exec("ALTER TABLE page_index_nodes ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0")
+  }
+  if (!pageIndexColumns.some(({ name }) => name === "key_items")) {
+    db.exec("ALTER TABLE page_index_nodes ADD COLUMN key_items TEXT NOT NULL DEFAULT '[]'")
+  }
+  if (!pageIndexColumns.some(({ name }) => name === "toc_source")) {
+    db.exec("ALTER TABLE page_index_nodes ADD COLUMN toc_source TEXT NOT NULL DEFAULT 'headings'")
+  }
+  if (!pageIndexColumns.some(({ name }) => name === "summary_kind")) {
+    db.exec("ALTER TABLE page_index_nodes ADD COLUMN summary_kind TEXT NOT NULL DEFAULT 'excerpt'")
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_page_index_doc_order ON page_index_nodes(document_id, order_index, node_id)"
+  )
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_page_index_scope_order ON page_index_nodes(tenant_id, knowledge_base_id, document_id, order_index, node_id)"
+  )
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_page_index_pages ON page_index_nodes(tenant_id, knowledge_base_id, page_start, page_end)"
+  )
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_sources_active_doc ON sources(lifecycle_state, active_doc_id)"
+  )
   // Ticket 08 P5: additive migration — kind discriminator absorbs pending
   // clarification into the same Conversation state (spec §7 L1538). Existing
   // P1 rows default to 'validated' so loadRecentTurns behavior is unchanged.

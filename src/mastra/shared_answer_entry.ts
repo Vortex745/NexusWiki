@@ -298,6 +298,7 @@ export async function createSharedAnswerEntry(
     db,
     elasticsearch,
     embeddingClient,
+    chatClient,
     ...(options.searchOperations
       ? { searchOperations: options.searchOperations }
       : {}),

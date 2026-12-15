@@ -35,6 +35,7 @@ import {
   validateChannelSelection,
 } from "./interface"
 import { rrf } from "./rrf"
+import { navigatePageIndex } from "../page_index"
 
 const CHANNEL_TOP_K = 5
 const RESULT_TOP_K = 10
@@ -297,7 +298,14 @@ export interface SearchOperations {
   vectorSearch(query: Query, topK: number, hypothesis?: string, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   bm25Search(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
   graphSearch(query: Query, topK: number, seeds?: string[], accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
-  pageIndexSearch(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]>
+  pageIndexSearch(
+    query: Query,
+    topK: number,
+    accessContext?: AccessContext,
+    retrievalScope?: RetrievalScope,
+    signal?: AbortSignal,
+    options?: { allowLlm?: boolean }
+  ): Promise<RetrievalResult[]>
   rerank(query: string, results: RetrievalResult[], signal?: AbortSignal): Promise<RetrievalResult[]>
   loadParents(identities: Array<{ documentId: string; id: string }>, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<Chunk[]>
 }
@@ -326,6 +334,10 @@ export interface RuntimeSearchDependencies {
    * publishes the fused order and reports `rerank reason: not_configured`
    * (degraded status) instead of falling back to any other scorer. */
   reranker?: Reranker
+  /** Optional tenant-scoped, budget-tracked chat client for Tier-2 PageIndex tree navigation. */
+  pageIndexChatClient?: OpenAI
+  pageIndexChatModel?: string
+  pageIndexLlmTimeoutMs?: number
 }
 
 export class RuntimeSearchOperations implements SearchOperations {
@@ -631,68 +643,193 @@ export class RuntimeSearchOperations implements SearchOperations {
     }
   }
 
-  async pageIndexSearch(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]> {
+  async pageIndexSearch(
+    query: Query,
+    topK: number,
+    accessContext?: AccessContext,
+    retrievalScope?: RetrievalScope,
+    signal?: AbortSignal,
+    options?: { allowLlm?: boolean }
+  ): Promise<RetrievalResult[]> {
     // Ticket 06 (KB-03B): an explicit empty scope means "no knowledge
     // context" — no node lookup, no ES query.
     if (hasNoKnowledgeContext(retrievalScope)) return []
     const repo = this.dependencies.pageIndexRepo
     if (!repo) throw new Error("pageIndex repository unavailable")
-    // PT-10 (F1): eligibility is part of the bounded selection, so the five
-    // slots are spent on nodes this caller may actually read.
-    const allNodes = repo.searchNodes(
-      query.text,
-      PAGE_INDEX_NODE_LIMIT,
-      this.pageIndexEligibility(accessContext, retrievalScope)
-    )
+    const eligibility = this.pageIndexEligibility(accessContext, retrievalScope)
+    const navigation = await navigatePageIndex(repo, query.text, {
+      limit: PAGE_INDEX_NODE_LIMIT,
+      eligibility,
+      ...(options?.allowLlm !== undefined ? { allowLlm: options.allowLlm } : {}),
+      ...(this.dependencies.pageIndexLlmTimeoutMs !== undefined
+        ? { llmTimeoutMs: this.dependencies.pageIndexLlmTimeoutMs }
+        : {}),
+      ...(this.dependencies.pageIndexChatClient && this.dependencies.pageIndexChatModel
+        ? {
+            chatClient: this.dependencies.pageIndexChatClient,
+            chatModel: this.dependencies.pageIndexChatModel,
+          }
+        : {}),
+      signal,
+    })
     // Defense in depth, deliberately kept: the application-layer filters still
     // run, so a repository that ignored the eligibility argument — or a row that
     // lost eligibility between the query and this line — cannot reach hydration.
     const nodes = filterByKnowledgeBase(
-      filterNodesByAccessContext(allNodes, accessContext),
+      filterNodesByAccessContext(navigation.nodes, accessContext),
       retrievalScope
     )
-    if (nodes.length === 0) return []
+    const authorizedDocIds = new Set(nodes.map((node) => node.documentId))
+    const pageRanges = navigation.pageRanges.filter(
+      (range) => authorizedDocIds.size === 0 || authorizedDocIds.has(range.documentId)
+    )
+    if (nodes.length === 0 && pageRanges.length === 0) return []
+
     const seen = new Set<string>()
-    const unique = nodes.flatMap((node) =>
-      node.linkedChunkIds.map((chunkId) => ({ documentId: node.documentId, chunkId }))
-    ).filter(({ documentId, chunkId }) => {
-      const key = `${documentId}\0${chunkId}`
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    }).slice(0, topK)
-    if (unique.length === 0) return []
-    const esRes = await this.dependencies.es.search({
-      index: this.indexName,
-      query: {
-        bool: {
-          minimum_should_match: 1,
-          should: unique.map(({ documentId, chunkId }) => ({
-            bool: {
-              must: [
-                { term: { documentId } },
-                { term: { id: chunkId } },
-              ],
-            },
-          })),
-          filter: [
-            childFilter(),
-            ...this.activeTermsFilter(),
-            ...accessContextFilter(accessContext),
-            // Ticket 06 (KB-03B): chunk hydration re-checks the knowledge scope.
-            ...knowledgeBaseFilter(retrievalScope),
-          ],
+    const rankByKey = new Map<string, number>()
+    const unique: Array<{ documentId: string; chunkId: string }> = []
+    for (const node of nodes) {
+      for (const chunkId of node.linkedChunkIds) {
+        const key = `${node.documentId}\0${chunkId}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        rankByKey.set(key, unique.length)
+        unique.push({ documentId: node.documentId, chunkId })
+        if (unique.length >= topK) break
+      }
+      if (unique.length >= topK) break
+    }
+
+    const baseFilters = [
+      childFilter(),
+      ...this.activeTermsFilter(),
+      ...accessContextFilter(accessContext),
+      // Ticket 06 (KB-03B): chunk hydration re-checks the knowledge scope.
+      ...knowledgeBaseFilter(retrievalScope),
+    ]
+
+    const results: RetrievalResult[] = []
+    const hydratedKeys = new Set<string>()
+
+    if (unique.length > 0) {
+      const esRes = await this.dependencies.es.search({
+        index: this.indexName,
+        query: {
+          bool: {
+            minimum_should_match: 1,
+            should: unique.map(({ documentId, chunkId }) => ({
+              bool: {
+                must: [
+                  { term: { documentId } },
+                  { term: { id: chunkId } },
+                ],
+              },
+            })),
+            filter: baseFilters,
+          },
         },
-      },
-      size: topK,
-      _source: true,
-    }, { signal })
-    return esRes.hits.hits.map((hit) => ({
-      chunk: hit._source as unknown as Chunk,
-      score: hit._score ?? 0,
-      source: "pageIndex" as const,
-      wikilinks: [],
-    }))
+        size: topK,
+        _source: true,
+      }, { signal })
+
+      const mapped = esRes.hits.hits.map((hit) => {
+        const chunk = hit._source as unknown as Chunk
+        const key = `${chunk.documentId}\0${chunk.id}`
+        hydratedKeys.add(key)
+        return {
+          chunk,
+          score: hit._score ?? 0,
+          source: "pageIndex" as const,
+          wikilinks: [],
+          _rank: rankByKey.get(key) ?? Number.MAX_SAFE_INTEGER,
+        }
+      })
+      mapped.sort((a, b) => a._rank - b._rank)
+      for (const { _rank: _, ...item } of mapped) {
+        results.push(item)
+      }
+    }
+
+    // Fallback ES page-range hydration for bookmark-synthesized nodes, scanned
+    // page nodes, or explicit LLM page selections that carry no linkedChunkIds.
+    const unlinkedRanges: Array<{ documentId: string; pageStart: number; pageEnd: number }> = []
+    const seenRange = new Set<string>()
+    for (const node of nodes) {
+      if (node.linkedChunkIds.length === 0 && node.pageStart !== null && node.pageEnd !== null) {
+        const key = `${node.documentId}:${node.pageStart}-${node.pageEnd}`
+        if (!seenRange.has(key)) {
+          seenRange.add(key)
+          unlinkedRanges.push({
+            documentId: node.documentId,
+            pageStart: node.pageStart,
+            pageEnd: node.pageEnd,
+          })
+        }
+      }
+    }
+    if (results.length < topK) {
+      for (const range of pageRanges) {
+        const key = `${range.documentId}:${range.pageStart}-${range.pageEnd}`
+        if (!seenRange.has(key)) {
+          seenRange.add(key)
+          unlinkedRanges.push(range)
+        }
+      }
+    }
+
+    if (unlinkedRanges.length > 0 && results.length < topK) {
+      const remaining = topK - results.length
+      const pageRes = await this.dependencies.es.search({
+        index: this.indexName,
+        query: {
+          bool: {
+            minimum_should_match: 1,
+            should: unlinkedRanges.map(({ documentId, pageStart, pageEnd }) => ({
+              bool: {
+                must: [
+                  { term: { documentId } },
+                  {
+                    bool: {
+                      minimum_should_match: 1,
+                      should: [
+                        { range: { "metadata.page": { gte: pageStart, lte: pageEnd } } },
+                        {
+                          range: {
+                            "metadata.normalizedBlocks.page": {
+                              gte: pageStart,
+                              lte: pageEnd,
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            })),
+            filter: baseFilters,
+          },
+        },
+        size: remaining,
+        _source: true,
+      }, { signal })
+
+      for (const hit of pageRes.hits.hits) {
+        const chunk = hit._source as unknown as Chunk
+        const key = `${chunk.documentId}\0${chunk.id}`
+        if (hydratedKeys.has(key)) continue
+        hydratedKeys.add(key)
+        results.push({
+          chunk,
+          score: hit._score ?? 0,
+          source: "pageIndex" as const,
+          wikilinks: [],
+        })
+        if (results.length >= topK) break
+      }
+    }
+
+    return results.slice(0, topK)
   }
 
   async rerank(query: string, results: RetrievalResult[], signal?: AbortSignal): Promise<RetrievalResult[]> {
@@ -1034,7 +1171,15 @@ export class SearcherImpl implements Searcher {
       },
       {
         name: "pageIndex",
-        run: () => this.operations.pageIndexSearch(query, CHANNEL_TOP_K, accessContext, retrievalScope, signal),
+        run: () =>
+          this.operations.pageIndexSearch(
+            query,
+            CHANNEL_TOP_K,
+            accessContext,
+            retrievalScope,
+            signal,
+            { allowLlm: selectedChannels.length === 1 }
+          ),
       },
     ]
     const selectedRunners = allChannelRunners.filter(({ name }) => selectedSet.has(name))

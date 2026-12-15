@@ -33,6 +33,14 @@ import {
   configureIngestionTracing,
 } from "./ingestion/storage"
 import { createWorkspaceIngestionStoreResolver } from "./ingestion/storage/workspace_store"
+import {
+  configurePageIndexAdmissionPolicy,
+  configurePageIndexChatResolver,
+  configurePageIndexTypeSafeResolver,
+  createWorkspacePageIndexTypeSafeResolver,
+  pageIndexAdmissionPolicyFromConfig,
+  createWorkspacePageIndexChatResolver,
+} from "./ingestion/page_index"
 import { WorkspaceModelProfileStore } from "./models/workspace_profiles"
 import { configureDecisionTracing } from "./runtime/decision_call"
 import { createMastraRuntimeBoundary } from "./mastra/runtime_boundary"
@@ -150,6 +158,20 @@ async function main() {
       graphDriver: answerRuntime.processRuntime.neo4jDriver,
     }),
   )
+  configurePageIndexChatResolver(
+    createWorkspacePageIndexChatResolver({
+      config: cfg,
+      profiles: workspaceProfiles,
+      tracing: tracingRuntime,
+    }),
+  )
+  configurePageIndexTypeSafeResolver(
+    createWorkspacePageIndexTypeSafeResolver({
+      config: cfg,
+      profiles: workspaceProfiles,
+    }),
+  )
+  configurePageIndexAdmissionPolicy(pageIndexAdmissionPolicyFromConfig(cfg))
 
   // Ticket 05: build the OIDC config + concrete IdentityAdapter from the
   // environment. In single_tenant mode loadOidcConfig returns a noop config

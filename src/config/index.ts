@@ -200,6 +200,15 @@ export interface AppConfig {
    * session that triggers folding it into long-term memory. Default 24_000.
    */
   contextCompactTokens?: number
+  pageIndexMinChars?: number
+  pageIndexAutoChars?: number
+  pageIndexMaxTableRatio?: number
+  pageIndexAdmissionUseTypeSafe?: boolean
+  retrievalIntentMode?: "intent" | "llm"
+  retrievalPageIndexKeywords?: string[]
+  retrievalRagKeywords?: string[]
+  retrievalGraphKeywords?: string[]
+  pageIndexLlmTimeoutMs?: number
 }
 
 function required(key: string): string {
@@ -273,6 +282,32 @@ function boundedIntegerEnv(key: string, fallback: number, min: number, max: numb
     throw new Error(`${key} must be an integer between ${min} and ${max}`)
   }
   return value
+}
+
+function boundedFloatEnv(key: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[key]?.trim()
+  if (!raw) return fallback
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`${key} must be a number between ${min} and ${max}`)
+  }
+  return value
+}
+
+function keywordListEnv(key: string): string[] {
+  const raw = process.env[key]?.trim()
+  if (!raw) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，;；\r\n]+/)) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const norm = trimmed.toLowerCase()
+    if (seen.has(norm)) continue
+    seen.add(norm)
+    out.push(trimmed)
+  }
+  return out
 }
 
 function optionalPricingTable(): AppConfig["answerRunModelPricing"] {
@@ -354,6 +389,17 @@ export function loadConfig(): AppConfig {
     decisionRequestTimeoutMs > 2_147_483_647) {
     throw new Error("DECISION_REQUEST_TIMEOUT_MS must be a positive integer no greater than 2147483647")
   }
+  const rawRetrievalIntentMode = process.env.RETRIEVAL_INTENT_MODE?.trim().toLowerCase() || "intent"
+  if (rawRetrievalIntentMode !== "intent" && rawRetrievalIntentMode !== "llm") {
+    throw new Error("RETRIEVAL_INTENT_MODE must be intent or llm")
+  }
+  const pageIndexMinChars = integerEnv("PAGEINDEX_MIN_CHARS", "non-negative", 3_000)
+  const pageIndexAutoChars = integerEnv("PAGEINDEX_AUTO_CHARS", "non-negative", 8_000)
+  const pageIndexMaxTableRatio = boundedFloatEnv("PAGEINDEX_MAX_TABLE_RATIO", 0.75, 0, 1)
+  const pageIndexAdmissionUseTypeSafe =
+    process.env.PAGEINDEX_ADMISSION_USE_TYPESAFE !== "0" &&
+    process.env.PAGEINDEX_ADMISSION_USE_TYPESAFE?.toLowerCase() !== "false"
+  const pageIndexLlmTimeoutMs = boundedIntegerEnv("PAGEINDEX_LLM_TIMEOUT_MS", 2_500, 200, 60_000)
   _config = {
     esNode: process.env.ES_NODE || "http://localhost:9200",
     esApiKey: process.env.ES_API_KEY || "",
@@ -442,6 +488,15 @@ export function loadConfig(): AppConfig {
     answerRunMaxCostMicros: integerEnv("ANSWER_RUN_MAX_COST_MICROS", "non-negative"),
     answerRunModelPricing: optionalPricingTable(),
     contextCompactTokens: integerEnv("CONTEXT_COMPACT_TOKENS", "positive", 24_000),
+    pageIndexMinChars,
+    pageIndexAutoChars,
+    pageIndexMaxTableRatio,
+    pageIndexAdmissionUseTypeSafe,
+    retrievalIntentMode: rawRetrievalIntentMode,
+    retrievalPageIndexKeywords: keywordListEnv("RETRIEVAL_PAGEINDEX_KEYWORDS"),
+    retrievalRagKeywords: keywordListEnv("RETRIEVAL_RAG_KEYWORDS"),
+    retrievalGraphKeywords: keywordListEnv("RETRIEVAL_GRAPH_KEYWORDS"),
+    pageIndexLlmTimeoutMs,
   }
   return _config
 }
