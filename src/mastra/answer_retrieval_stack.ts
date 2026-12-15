@@ -54,6 +54,7 @@ export interface AnswerRetrievalStackContext {
   db: DB
   elasticsearch: ElasticsearchClient
   embeddingClient: OpenAI
+  chatClient?: OpenAI
   /** LO-12: the process-wide tracing runtime, so rerank calls are observed. */
   tracing?: TracingRuntime
   /**
@@ -118,6 +119,12 @@ export function createAnswerRetrievalStack(
       indexName: resolveChunkIndexName(undefined, cfg),
       pageIndexRepo,
       activeVersionRepo,
+      ...(context.chatClient
+        ? {
+            pageIndexChatClient: context.chatClient,
+            pageIndexChatModel: cfg.openaiChatModel,
+          }
+        : {}),
       ...(reranker ? { reranker } : {}),
     })
   // Ticket 19 (AST-01B): the rerank-free variant — an assistant whose
@@ -143,6 +150,12 @@ export function createAnswerRetrievalStack(
         indexName: resolveChunkIndexName(undefined, cfg),
         pageIndexRepo,
         activeVersionRepo,
+        ...(context.chatClient
+          ? {
+              pageIndexChatClient: context.chatClient,
+              pageIndexChatModel: cfg.openaiChatModel,
+            }
+          : {}),
       })
   const searcherOperationsFor = (assistant?: AssistantRunSnapshot) =>
     assistant?.rerankModelProfileId === null && searchOperationsWithoutRerank

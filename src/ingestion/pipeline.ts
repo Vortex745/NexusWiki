@@ -36,7 +36,7 @@ import {
 import { findOversizedChunks, resolveEmbeddingLimits } from "./limits"
 import type { TracingRuntime } from "../tracing/contract"
 import { DOCREADER_UPSTREAM_SHA } from "./parser/docreader_pdf_types"
-import { buildPageIndex } from "./page_index_builder"
+import { buildAndSummarizePageIndex } from "./page_index_builder"
 import type { DB } from "./tracking/db"
 import { DocumentRepo } from "./tracking/doc_repo"
 import { PageIndexRepository } from "./tracking/page_index_repo"
@@ -65,6 +65,7 @@ interface ChunkStageResult {
   parser: ParserType | null
   parserReason: string | null
   /** UT-15: proof inputs captured during the stage (null for content-only docs). */
+  rawExtraction?: string | null
   rawExtractionSha256?: string | null
   parserConfigVersion?: string | null
 }
@@ -516,6 +517,7 @@ export class PipelineStageRunner implements IngestionStageRunner {
             blocks,
             parser: usedParser,
             parserReason,
+            rawExtraction,
             rawExtractionSha256: stageRawExtractionSha256,
             parserConfigVersion: parserConfigFingerprint(usedParser, parserRoute),
           }
@@ -594,9 +596,13 @@ export class PipelineStageRunner implements IngestionStageRunner {
             allowedGroups: document.allowedGroups,
             knowledgeBaseId: document.knowledgeBaseId,
           }, execution.signal)
-          const nodes = buildPageIndex(document, chunks)
-          if (nodes.length > 0) {
-            new PageIndexRepository(this.db).replaceNodes(document.id, nodes, {
+          const pageIndex = await buildAndSummarizePageIndex(document, chunks, {
+            rawExtraction: chunkResult.rawExtraction,
+            tenantId: document.tenantId,
+            signal: execution.signal,
+          })
+          if (pageIndex.nodes.length > 0) {
+            new PageIndexRepository(this.db).replaceNodes(document.id, pageIndex.nodes, {
               tenantId: document.tenantId,
               allowedGroups: document.allowedGroups,
               knowledgeBaseId: document.knowledgeBaseId,

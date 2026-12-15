@@ -19,6 +19,7 @@ import { toolToSearchOptions } from "../retrieval/tool_selector"
 import type { AccessContext } from "../access/context"
 import type { DocumentRepo } from "../ingestion/tracking/doc_repo"
 import type { PageIndexRepository } from "../ingestion/tracking/page_index_repo"
+import { paginateOutline } from "../ingestion/page_index/outline_format"
 import type { RetrievalResult } from "../types"
 import type { DB } from "../ingestion/tracking/db"
 import { registerWikiTools } from "../wiki/tools"
@@ -133,11 +134,13 @@ export function registerBuiltinTools(
       name: "document_lookup",
       description:
         "Read-only lookup of one document's active version inside the run's knowledge scope: " +
-        "metadata, a bounded content excerpt and its PageIndex section outline.",
+        "metadata, a bounded content excerpt and its ordered, paginated PageIndex section outline.",
       schema: z.strictObject({
         documentId: z.string().trim().min(1).max(200),
+        part: z.number().int().min(1).max(1000).optional(),
       }),
-      summarize: (args) => `documentId=${args.documentId.slice(0, 80)}`,
+      summarize: (args) =>
+        `documentId=${args.documentId.slice(0, 80)}${args.part ? `; part=${args.part}` : ""}`,
       execute: async (args, env) => {
         // The tool reads nothing without server identity — fail closed.
         if (!env.accessContext) return { found: false as const }
@@ -154,14 +157,18 @@ export function registerBuiltinTools(
         if (!doc || !inScope) {
           return { found: false as const }
         }
-        const outline = pageIndexRepo
-          .getNodesByDocument(doc.id)
-          .slice(0, 20)
-          .map((node) => ({
-            nodeId: node.nodeId,
-            title: node.title.slice(0, 200),
-            sectionPath: node.sectionPath,
-          }))
+        const paginated = paginateOutline(pageIndexRepo.getNodesByDocument(doc.id), {
+          part: args.part ?? 1,
+          docLabel: doc.title.slice(0, 200),
+        })
+        const outline = paginated.nodes.map((node) => ({
+          nodeId: node.nodeId,
+          title: node.title.slice(0, 200),
+          sectionPath: node.sectionPath,
+          pageStart: node.pageStart,
+          pageEnd: node.pageEnd,
+          summary: node.summary.slice(0, 300),
+        }))
         return {
           found: true as const,
           document: {
@@ -173,6 +180,12 @@ export function registerBuiltinTools(
             excerpt: doc.content.slice(0, MAX_DOC_EXCERPT),
           },
           outline,
+          outlineText: paginated.text,
+          pagination: {
+            part: paginated.part,
+            totalParts: paginated.totalParts,
+            hasMore: paginated.hasMore,
+          },
         }
       },
     })

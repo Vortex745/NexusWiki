@@ -1,5 +1,9 @@
 import type { DB } from "./db"
-import type { PageIndexNode } from "../../types"
+import type {
+  PageIndexNode,
+  PageIndexSummaryKind,
+  PageIndexTocSource,
+} from "../../types"
 import { defaultKnowledgeBaseId } from "../../types/knowledge_base"
 
 interface StoredRow {
@@ -16,67 +20,18 @@ interface StoredRow {
   tenant_id: string
   allowed_groups: string
   knowledge_base_id: string
+  order_index?: number
+  key_items?: string
+  toc_source?: string
+  summary_kind?: string
 }
 
-/**
- * Ticket 06 P3: optional access metadata passed by the pipeline caller.
- * When omitted, SQLite NOT NULL DEFAULT kicks in ('default' / '[]').
- */
 export interface PageIndexAccessMetadata {
   tenantId?: string
   allowedGroups?: string[]
-  /**
-   * Ticket 03 (KB-02A): the owning knowledge base. Optional so legacy callers
-   * fall back to the tenant's deterministic default knowledge base — never to
-   * an unowned row (criterion 4).
-   */
   knowledgeBaseId?: string
 }
 
-/**
- * Ticket PT-10 (audit finding F1): the caller's eligibility axes for a bounded
- * node search.
- *
- * Retrieval used to take `limit` nodes first and drop the ineligible ones
- * afterwards, so a node the caller could never read still consumed one of the
- * five slots and pushed an eligible target out of the run. This type is the
- * seam that moves that decision INTO the query: SQLite resolves every axis
- * below before `ORDER BY … LIMIT`, and the caller's ceiling is spent only on
- * already-eligible nodes.
- *
- * Each axis mirrors an existing application-layer filter EXACTLY — no new rules
- * are introduced here:
- *
- * - `tenantId` — a hard axis, like `filterNodesByAccessContext` /
- *   `accessContextFilter`. Absent → no predicate, which is how a caller without
- *   an AccessContext (legacy single-tenant probes, evaluation scopes) reads
- *   today. It never widens an admin: identity always carries its own tenant.
- * - `callerGroups` — like `filterNodesByAccessContext`: an empty (or absent)
- *   caller group list means a tenant-wide reader, so no group predicate is
- *   added; otherwise a node is eligible when its OWN `allowed_groups` is empty
- *   (a tenant-wide node) or intersects the caller's groups.
- * - `knowledgeBaseIds` — like `filterByKnowledgeBase` / `knowledgeBaseFilter`:
- *   absent → no knowledge axis (legacy reads span every base, as before);
- *   non-empty → only rows tagged with a listed base, and a row without a tag
- *   cannot be authorized, so it stays refused (fail closed); EMPTY → nothing is
- *   eligible, never an unfiltered read.
- * - `restrictToActiveDocumentVersions` — like `activeTermsFilterFor`: the node's
- *   `document_id` must be the active version of a source, i.e. exactly the set
- *   `ActiveVersionRepository.getActiveDocIds()` returns (the `sources` table of
- *   the same database — both repositories are always built from one connection).
- *   The three states are deliberately distinguishable, because the two failures
- *   they describe are different:
- *     - axis absent (no active-version repository wired) → no predicate, the
- *       pre-existing default behavior an evaluation scope depends on;
- *     - axis present + a non-empty active set → only active versions;
- *     - axis present + an EMPTY active set → nothing is eligible (fail closed),
- *       which is NOT the same as the axis being absent.
- *
- * Bounded-parameter note (PT-10 AC08): the active axis carries NO parameter, so
- * its size cannot grow the bound-parameter count; the remaining axes bind one
- * value per caller group and per selected knowledge base, which is the same set
- * the Elasticsearch `terms` clauses already send.
- */
 export interface PageIndexNodeEligibility {
   tenantId?: string
   callerGroups?: readonly string[]
@@ -84,7 +39,16 @@ export interface PageIndexNodeEligibility {
   restrictToActiveDocumentVersions?: boolean
 }
 
-function parsePath(value: string): string[] {
+export interface PageIndexDocumentSummary {
+  documentId: string
+  title: string
+  nodeCount: number
+  pageCount: number | null
+  tokenHits: number
+}
+
+function parseStringArray(value: string | undefined): string[] {
+  if (!value) return []
   try {
     const parsed = JSON.parse(value)
     return Array.isArray(parsed) ? parsed.map(String) : []
@@ -93,22 +57,107 @@ function parsePath(value: string): string[] {
   }
 }
 
+function parseTocSource(value: string | undefined): PageIndexTocSource {
+  if (value === "bookmarks" || value === "hybrid" || value === "pages") {
+    return value
+  }
+  return "headings"
+}
+
+function parseSummaryKind(value: string | undefined): PageIndexSummaryKind {
+  if (value === "raw_leaf" || value === "llm") {
+    return value
+  }
+  return "excerpt"
+}
+
 function toNode(row: StoredRow): PageIndexNode {
   return {
     documentId: row.document_id,
     nodeId: row.node_id,
     title: row.title,
-    sectionPath: parsePath(row.section_path),
+    sectionPath: parseStringArray(row.section_path),
     pageStart: row.page_start,
     pageEnd: row.page_end,
     summary: row.summary,
     parentId: row.parent_id,
-    childIds: parsePath(row.child_ids),
-    linkedChunkIds: parsePath(row.linked_chunk_ids),
+    childIds: parseStringArray(row.child_ids),
+    linkedChunkIds: parseStringArray(row.linked_chunk_ids),
+    orderIndex: typeof row.order_index === "number" ? row.order_index : 0,
+    keyItems: parseStringArray(row.key_items),
+    tocSource: parseTocSource(row.toc_source),
+    summaryKind: parseSummaryKind(row.summary_kind),
     tenantId: row.tenant_id,
-    allowedGroups: parsePath(row.allowed_groups),
+    allowedGroups: parseStringArray(row.allowed_groups),
     knowledgeBaseId: row.knowledge_base_id,
   }
+}
+
+function escapeLike(value: string): string {
+  return `%${value.replace(/[%_\\]/g, "\\$&")}%`
+}
+
+function appendEligibilityClauses(
+  conditions: string[],
+  params: Array<string | number>,
+  eligibility?: PageIndexNodeEligibility,
+  tableAlias = "page_index_nodes"
+): void {
+  if (eligibility?.tenantId !== undefined) {
+    conditions.push(`${tableAlias}.tenant_id = ?`)
+    params.push(eligibility.tenantId)
+  }
+
+  const callerGroups = eligibility?.callerGroups ?? []
+  if (callerGroups.length > 0) {
+    conditions.push(
+      `(json_valid(${tableAlias}.allowed_groups) = 0
+         OR json_array_length(${tableAlias}.allowed_groups) = 0
+         OR EXISTS (
+           SELECT 1 FROM json_each(${tableAlias}.allowed_groups) ag
+           WHERE ag.value IN (${callerGroups.map(() => "?").join(", ")})))`
+    )
+    params.push(...callerGroups)
+  }
+
+  const knowledgeBaseIds = eligibility?.knowledgeBaseIds
+  if (knowledgeBaseIds !== undefined) {
+    if (knowledgeBaseIds.length === 0) {
+      conditions.push("0")
+    } else {
+      conditions.push(
+        `${tableAlias}.knowledge_base_id IN (${knowledgeBaseIds.map(() => "?").join(", ")})`
+      )
+      params.push(...knowledgeBaseIds)
+    }
+  }
+
+  if (eligibility?.restrictToActiveDocumentVersions) {
+    conditions.push(
+      `EXISTS (SELECT 1 FROM sources s WHERE s.lifecycle_state = 'active' AND s.active_doc_id = ${tableAlias}.document_id)`
+    )
+  }
+}
+
+function mergePageIntervals(pages: readonly number[]): Array<[number, number]> {
+  const valid = [...new Set(pages.filter((p) => Number.isInteger(p) && p >= 1))].sort(
+    (a, b) => a - b
+  )
+  if (valid.length === 0) return []
+  const intervals: Array<[number, number]> = []
+  let start = valid[0]
+  let end = valid[0]
+  for (let i = 1; i < valid.length; i += 1) {
+    if (valid[i] === end + 1) {
+      end = valid[i]
+    } else {
+      intervals.push([start, end])
+      start = valid[i]
+      end = valid[i]
+    }
+  }
+  intervals.push([start, end])
+  return intervals.slice(0, 16)
 }
 
 export class PageIndexRepository {
@@ -125,14 +174,16 @@ export class PageIndexRepository {
         `INSERT INTO page_index_nodes (
           document_id, node_id, title, section_path, page_start, page_end,
           summary, parent_id, child_ids, linked_chunk_ids,
-          tenant_id, allowed_groups, knowledge_base_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tenant_id, allowed_groups, knowledge_base_id,
+          order_index, key_items, toc_source, summary_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       const tenantId = accessMetadata?.tenantId ?? "default"
       const allowedGroups = JSON.stringify(accessMetadata?.allowedGroups ?? [])
       const knowledgeBaseId = accessMetadata?.knowledgeBaseId ??
         defaultKnowledgeBaseId(tenantId)
-      for (const node of nodes) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        const node = nodes[i]
         insert.run(
           node.documentId,
           node.nodeId,
@@ -146,7 +197,11 @@ export class PageIndexRepository {
           JSON.stringify(node.linkedChunkIds),
           tenantId,
           allowedGroups,
-          knowledgeBaseId
+          knowledgeBaseId,
+          typeof node.orderIndex === "number" ? node.orderIndex : i,
+          JSON.stringify(node.keyItems ?? []),
+          node.tocSource ?? "headings",
+          node.summaryKind ?? "excerpt"
         )
       }
     })
@@ -155,73 +210,18 @@ export class PageIndexRepository {
 
   getNodesByDocument(documentId: string): PageIndexNode[] {
     const rows = this.db.prepare(
-      "SELECT * FROM page_index_nodes WHERE document_id = ? ORDER BY node_id"
+      "SELECT * FROM page_index_nodes WHERE document_id = ? ORDER BY order_index, node_id"
     ).all(documentId) as StoredRow[]
     return rows.map(toNode)
   }
 
-  /**
-   * The bounded node lookup.
-   *
-   * PT-10 (audit finding F1): every eligibility axis in `eligibility` is
-   * resolved by SQLite inside this one statement — before
-   * `ORDER BY document_id, node_id LIMIT ?` — so material the caller cannot read
-   * never occupies one of the `limit` slots an eligible target is competing for.
-   * The ceiling, the stable order and the unscoped legacy shape are unchanged:
-   * with no `eligibility` the query is exactly the pre-existing one.
-   */
   searchNodes(query: string, limit: number, eligibility?: PageIndexNodeEligibility): PageIndexNode[] {
     const pattern = `%${query.replace(/[%_]/g, "\\$&")}%`
     const conditions: string[] = [
       "(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')",
     ]
     const params: Array<string | number> = [pattern, pattern]
-
-    if (eligibility?.tenantId !== undefined) {
-      conditions.push("tenant_id = ?")
-      params.push(eligibility.tenantId)
-    }
-
-    // Group visibility mirrors filterNodesByAccessContext: it only applies when
-    // the caller HAS groups, and an unrestricted (empty) node is tenant-wide.
-    // Malformed JSON degrades to "unrestricted" exactly like the repository's
-    // own parser (parsePath → []), so a damaged tag column can neither hide a
-    // tenant-wide node nor abort the statement.
-    const callerGroups = eligibility?.callerGroups ?? []
-    if (callerGroups.length > 0) {
-      conditions.push(
-        `(json_valid(allowed_groups) = 0
-           OR json_array_length(allowed_groups) = 0
-           OR EXISTS (
-             SELECT 1 FROM json_each(page_index_nodes.allowed_groups) ag
-             WHERE ag.value IN (${callerGroups.map(() => "?").join(", ")})))`
-      )
-      params.push(...callerGroups)
-    }
-
-    // Knowledge scope mirrors filterByKnowledgeBase: untagged rows cannot be
-    // authorized under an explicit scope, and an explicit EMPTY scope selects
-    // nothing rather than everything.
-    const knowledgeBaseIds = eligibility?.knowledgeBaseIds
-    if (knowledgeBaseIds !== undefined) {
-      if (knowledgeBaseIds.length === 0) {
-        conditions.push("0")
-      } else {
-        conditions.push(
-          `knowledge_base_id IN (${knowledgeBaseIds.map(() => "?").join(", ")})`
-        )
-        params.push(...knowledgeBaseIds)
-      }
-    }
-
-    // Active-version axis: the same set ActiveVersionRepository.getActiveDocIds()
-    // returns, expressed as a subquery so the size of the active set never
-    // becomes a bound parameter (and never becomes a list read into memory).
-    if (eligibility?.restrictToActiveDocumentVersions) {
-      conditions.push(
-        "EXISTS (SELECT 1 FROM sources s WHERE s.lifecycle_state = 'active' AND s.active_doc_id = page_index_nodes.document_id)"
-      )
-    }
+    appendEligibilityClauses(conditions, params, eligibility)
 
     const rows = this.db.prepare(
       `SELECT * FROM page_index_nodes
@@ -229,6 +229,163 @@ export class PageIndexRepository {
        ORDER BY document_id, node_id
        LIMIT ?`
     ).all(...params, limit) as StoredRow[]
+    return rows.map(toNode)
+  }
+
+  findNodesByPages(
+    pages: readonly number[],
+    limit: number,
+    eligibility?: PageIndexNodeEligibility,
+    documentIds?: readonly string[]
+  ): PageIndexNode[] {
+    const intervals = mergePageIntervals(pages)
+    if (intervals.length === 0 || limit <= 0) return []
+    const conditions: string[] = [
+      "page_index_nodes.page_start IS NOT NULL",
+      "page_index_nodes.page_end IS NOT NULL",
+    ]
+    const params: Array<string | number> = []
+
+    const intervalClauses = intervals.map(([start, end]) => {
+      params.push(end, start)
+      return "(page_index_nodes.page_start <= ? AND page_index_nodes.page_end >= ?)"
+    })
+    conditions.push(`(${intervalClauses.join(" OR ")})`)
+
+    if (documentIds && documentIds.length > 0) {
+      conditions.push(
+        `page_index_nodes.document_id IN (${documentIds.map(() => "?").join(", ")})`
+      )
+      params.push(...documentIds)
+    }
+
+    appendEligibilityClauses(conditions, params, eligibility)
+
+    const rows = this.db.prepare(
+      `SELECT * FROM page_index_nodes
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY (page_index_nodes.page_end - page_index_nodes.page_start) ASC,
+                page_index_nodes.document_id,
+                page_index_nodes.order_index,
+                page_index_nodes.node_id
+       LIMIT ?`
+    ).all(...params, limit) as StoredRow[]
+    return rows.map(toNode)
+  }
+
+  findNodesByTokens(
+    tokens: readonly string[],
+    limit: number,
+    eligibility?: PageIndexNodeEligibility
+  ): PageIndexNode[] {
+    const normalized = [...new Set(tokens.map((t) => t.trim()).filter(Boolean))].slice(0, 8)
+    if (normalized.length === 0 || limit <= 0) return []
+
+    const scoreParts: string[] = []
+    const scoreParams: Array<string | number> = []
+    const matchParts: string[] = []
+    const matchParams: Array<string | number> = []
+
+    for (const token of normalized) {
+      const pattern = escapeLike(token)
+      scoreParts.push(
+        `(CASE WHEN page_index_nodes.title LIKE ? ESCAPE '\\' THEN 3 ELSE 0 END` +
+          ` + CASE WHEN page_index_nodes.key_items LIKE ? ESCAPE '\\' THEN 2 ELSE 0 END` +
+          ` + CASE WHEN page_index_nodes.summary LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`
+      )
+      scoreParams.push(pattern, pattern, pattern)
+      matchParts.push(
+        `(page_index_nodes.title LIKE ? ESCAPE '\\' OR page_index_nodes.key_items LIKE ? ESCAPE '\\' OR page_index_nodes.summary LIKE ? ESCAPE '\\')`
+      )
+      matchParams.push(pattern, pattern, pattern)
+    }
+
+    const conditions: string[] = [`(${matchParts.join(" OR ")})`]
+    const whereParams: Array<string | number> = [...matchParams]
+    appendEligibilityClauses(conditions, whereParams, eligibility)
+
+    const rows = this.db.prepare(
+      `SELECT page_index_nodes.*, (${scoreParts.join(" + ")}) AS match_score
+       FROM page_index_nodes
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY match_score DESC,
+                page_index_nodes.document_id,
+                page_index_nodes.order_index,
+                page_index_nodes.node_id
+       LIMIT ?`
+    ).all(...scoreParams, ...whereParams, limit) as StoredRow[]
+    return rows.map(toNode)
+  }
+
+  listEligibleDocuments(
+    limit: number,
+    eligibility?: PageIndexNodeEligibility,
+    queryTokens?: readonly string[]
+  ): PageIndexDocumentSummary[] {
+    if (limit <= 0) return []
+    const tokens = [...new Set((queryTokens ?? []).map((t) => t.trim()).filter(Boolean))].slice(0, 8)
+    const hitParts: string[] = []
+    const hitParams: Array<string | number> = []
+    for (const token of tokens) {
+      const pattern = escapeLike(token)
+      hitParts.push(
+        `(CASE WHEN page_index_nodes.title LIKE ? ESCAPE '\\' OR page_index_nodes.key_items LIKE ? ESCAPE '\\' OR page_index_nodes.summary LIKE ? ESCAPE '\\' OR COALESCE(d.title, '') LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)`
+      )
+      hitParams.push(pattern, pattern, pattern, pattern)
+    }
+    const tokenHitsExpr = hitParts.length > 0 ? `SUM(${hitParts.join(" + ")})` : "0"
+
+    const conditions: string[] = ["1 = 1"]
+    const whereParams: Array<string | number> = []
+    appendEligibilityClauses(conditions, whereParams, eligibility)
+
+    const rows = this.db.prepare(
+      `SELECT page_index_nodes.document_id AS document_id,
+              COALESCE(MAX(d.title), page_index_nodes.document_id) AS title,
+              COUNT(*) AS node_count,
+              MAX(page_index_nodes.page_end) AS page_count,
+              ${tokenHitsExpr} AS token_hits
+       FROM page_index_nodes
+       LEFT JOIN documents d ON d.doc_id = page_index_nodes.document_id
+       WHERE ${conditions.join(" AND ")}
+       GROUP BY page_index_nodes.document_id
+       ORDER BY token_hits DESC, node_count DESC, page_index_nodes.document_id
+       LIMIT ?`
+    ).all(...hitParams, ...whereParams, limit) as Array<{
+      document_id: string
+      title: string
+      node_count: number
+      page_count: number | null
+      token_hits: number
+    }>
+    return rows.map((row) => ({
+      documentId: row.document_id,
+      title: row.title,
+      nodeCount: row.node_count,
+      pageCount: row.page_count,
+      tokenHits: row.token_hits ?? 0,
+    }))
+  }
+
+  getTreesForDocuments(
+    documentIds: readonly string[],
+    eligibility?: PageIndexNodeEligibility
+  ): PageIndexNode[] {
+    const uniqueIds = [...new Set(documentIds.filter(Boolean))]
+    if (uniqueIds.length === 0) return []
+    const conditions: string[] = [
+      `page_index_nodes.document_id IN (${uniqueIds.map(() => "?").join(", ")})`,
+    ]
+    const params: Array<string | number> = [...uniqueIds]
+    appendEligibilityClauses(conditions, params, eligibility)
+
+    const rows = this.db.prepare(
+      `SELECT * FROM page_index_nodes
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY page_index_nodes.document_id,
+                page_index_nodes.order_index,
+                page_index_nodes.node_id`
+    ).all(...params) as StoredRow[]
     return rows.map(toNode)
   }
 }

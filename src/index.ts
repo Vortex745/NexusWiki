@@ -33,6 +33,10 @@ import {
   configureIngestionTracing,
 } from "./ingestion/storage"
 import { createWorkspaceIngestionStoreResolver } from "./ingestion/storage/workspace_store"
+import {
+  configurePageIndexChatResolver,
+  createWorkspacePageIndexChatResolver,
+} from "./ingestion/page_index"
 import { WorkspaceModelProfileStore } from "./models/workspace_profiles"
 import { configureDecisionTracing } from "./runtime/decision_call"
 import { createMastraRuntimeBoundary } from "./mastra/runtime_boundary"
@@ -148,6 +152,13 @@ async function main() {
       profiles: workspaceProfiles,
       elasticsearch: answerRuntime.processRuntime.elasticsearch,
       graphDriver: answerRuntime.processRuntime.neo4jDriver,
+    }),
+  )
+  configurePageIndexChatResolver(
+    createWorkspacePageIndexChatResolver({
+      config: cfg,
+      profiles: workspaceProfiles,
+      tracing: tracingRuntime,
     }),
   )
 

@@ -14,6 +14,7 @@ import type { AnswerRuntime } from "../answer/runtime"
 import type { AccessContext } from "../access/context"
 import type { ReasoningCapability } from "../types"
 import { createOpenAIClient, openaiClientOptions } from "../clients"
+import { createRunBudgetedOpenAIClient } from "../runtime/openai_budget_client"
 import { ActiveVersionRepository } from "../ingestion/tracking/active_version_repo"
 import { PageIndexRepository } from "../ingestion/tracking/page_index_repo"
 import type { WorkspaceModelProfileStore } from "../models/workspace_profiles"
@@ -114,7 +115,10 @@ export class WorkspaceAnswerEntries {
     if (cached) return cached
 
     const config = this.configFor(tenantId)
-    const chatClient = this.chatClient(config)
+    const chatClient = createRunBudgetedOpenAIClient(
+      this.chatClient(config),
+      this.options.answerRuntime.tracing
+    )
     const embeddingClient = this.embeddingClient(config)
     const reranker = this.rerankerFor(config)
     const db = this.options.answerRuntime.processRuntime.db
@@ -125,6 +129,8 @@ export class WorkspaceAnswerEntries {
       indexName: config.esChunkIndexName,
       pageIndexRepo: new PageIndexRepository(db),
       activeVersionRepo: new ActiveVersionRepository(db),
+      pageIndexChatClient: chatClient,
+      pageIndexChatModel: config.openaiChatModel,
       ...(reranker ? { reranker } : {}),
     })
 

@@ -26,8 +26,13 @@ from contextlib import redirect_stdout
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: builtin_pdf_extract.py <pdf-path>", file=sys.stderr)
+    args = sys.argv[1:]
+    outline_only = False
+    if "--outline-only" in args:
+        outline_only = True
+        args = [arg for arg in args if arg != "--outline-only"]
+    if len(args) != 1:
+        print("usage: builtin_pdf_extract.py [--outline-only] <pdf-path>", file=sys.stderr)
         return 2
     try:
         import fitz  # PyMuPDF
@@ -36,9 +41,14 @@ def main() -> int:
         return 3
 
     try:
-        doc = fitz.open(sys.argv[1])
+        doc = fitz.open(args[0])
     except Exception as error:  # noqa: BLE001 - surfaced to the caller as JSON
         print(json.dumps({"error": f"cannot open PDF: {error}"}))
+        return 1
+
+    if outline_only and getattr(doc, "needs_pass", False):
+        print(json.dumps({"error": "cannot read PDF pages: encrypted PDF requires password"}))
+        doc.close()
         return 1
 
     # fitz's private _TocClear flag silences slow-to-run warnings on some
@@ -66,6 +76,20 @@ def main() -> int:
             outline.append({"level": max(1, min(level, 6)), "title": title, "page": page})
         except Exception:
             continue
+
+    if outline_only:
+        print(
+            json.dumps(
+                {
+                    "version": 1,
+                    "pageCount": doc.page_count,
+                    "outline": outline,
+                },
+                ensure_ascii=False,
+            )
+        )
+        doc.close()
+        return 0
 
     blocks = []
     tables = []
