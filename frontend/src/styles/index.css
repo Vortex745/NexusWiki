@@ -431,6 +431,12 @@
 .sidebar-shell:not([data-collapsed="true"]) .sidebar-recent {
   min-height: 4.75rem;
 }
+/* Controls inside overflow-clipped sidebar sections keep their focus ring
+   inside the element border so scroll frames do not slice off the outline. */
+.sidebar-shell .sidebar-module :is(button, a, [role="checkbox"]):focus-visible,
+.sidebar-shell .sidebar-recent .scrollbar-hidden :is(button, a):focus-visible {
+  --focus-outline-offset: -2px;
+}
 /* The expert picker keeps the sidebar's small section label while the rows and
    the travelling highlight stay entirely Arc-owned. Rows share the sidebar's
    edges like every control above them. */

@@ -20,7 +20,7 @@
   --surface-muted: var(--neutral-2);
   --foreground: var(--neutral-11);
   --text-secondary: var(--neutral-8);
-  --text-muted: var(--neutral-7);
+  --text-muted: oklch(55% 0 0);
   --border: oklch(93.5% 0 0);
   --border-subtle: oklch(96.5% 0 0);
   --border-strong: oklch(82% 0 0);
@@ -43,6 +43,9 @@
   /* Pointer focus draws no ring (product decision). --focus-ring is the halo a few fields drew for any input method, so it stays transparent.
      Keyboard focus uses the outline at the end of this file; tune it with --focus-outline, --focus-outline-width and --focus-outline-offset. */
   --focus-ring: transparent;
+  --focus-outline-width: 2px;
+  --focus-outline-offset: 2px;
+  --focus-outline: color-mix(in oklab, var(--accent-strong) 72%, transparent);
   --success: oklch(49% .19 150);
   --warning: oklch(58% .18 75);
   --danger: oklch(54% .21 25);

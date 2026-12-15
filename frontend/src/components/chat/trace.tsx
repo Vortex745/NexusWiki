@@ -73,7 +73,7 @@ function TraceDescription({
     <span
       data-slot="trace-description"
       className={cn(
-        "shrink-0 text-faint/70 tabular-nums",
+        "shrink-0 text-faint tabular-nums",
         className,
       )}
       {...props}

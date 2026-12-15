@@ -5,6 +5,7 @@
 .root[data-anchor="start"] .shell { right: auto; left: 0; }
 .shell[data-expanded] { border-color: var(--border-strong); color: var(--foreground); }
 .shell:has(> .trigger:focus-visible), .shell:has(> .input:focus) { border-color: var(--foreground); box-shadow: 0 0 0 3px var(--focus-ring); color: var(--foreground); }
+.shell:has(> .trigger:focus-visible) { outline: var(--focus-outline-width, 2px) solid var(--focus-outline, color-mix(in oklab, var(--accent-strong) 72%, transparent)); outline-offset: var(--focus-outline-offset, 2px); }
 @media (hover: hover) and (pointer: fine) {
   .shell:not([data-expanded]):hover { background: var(--surface-muted); color: var(--foreground); }
   .shell[data-expanded]:not(:has(> .input:focus)):hover { border-color: var(--foreground); }
@@ -13,7 +14,7 @@
 /* A compact press while it is still a button; the morph takes over on release. */
 .shell:not([data-expanded]):has(> .trigger:active) { transform: scale(.97); transition-duration: var(--duration-fast), var(--duration-fast), var(--duration-fast), var(--duration-standard), var(--duration-instant); }
 .trigger { position: absolute; z-index: 1; inset: 0; margin: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.trigger:focus-visible { outline: none; }
+.trigger:focus-visible { outline: none; --focus-outline-width: 0px; }
 /* The glass sits at the leading edge, so it is centered in the circle and rides that edge to its place in the open field. */
 /* The host may re-pin the glyph to its own icon size (--es-glyph-half); the
    offsets follow that value, so a smaller glyph stays optically centred. */
