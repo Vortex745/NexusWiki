@@ -28,9 +28,14 @@ import {
   UrlPolicyDenyError,
   type FetchOptions,
 } from "../ingestion/url_fetcher"
+import { detectTypeConflict } from "../ingestion/admission"
+import { decodeResponseBytes, extractHtmlMarkdown } from "../ingestion/html_extract"
 import type { IngestionLifecycle, IngestionSubmission } from "../ingestion/lifecycle"
+import {
+  selectParserRoute,
+  SUPPORTED_DOCUMENT_EXTENSIONS,
+} from "../ingestion/parser/router"
 import type { TaskTraceContext } from "../tracing/contract"
-import { htmlToText } from "../web/web_evidence"
 import { TaskRepo } from "../ingestion/tracking/task_repo"
 import {
   RetirementServiceImpl,
@@ -56,6 +61,10 @@ export type SyncPageFailureKind =
   | "http_error"
   | "network"
   | "empty"
+  | "unsupported_type"
+  | "type_conflict"
+  | "content_too_large"
+  | "decode_error"
 
 export interface SyncDataSource {
   id: string
@@ -196,8 +205,39 @@ export const SYNC_INTERVAL_MS: Record<Exclude<SyncInterval, "manual">, number> =
 }
 /** Bounded sync window: a sitemap sync reads at most this many pages. */
 export const SYNC_MAX_PAGES_PER_RUN = 10
+export const SYNC_MAX_EXTRACTED_CHARS = 500_000
 const SYNC_FETCH_TIMEOUT_MS = 20_000
 const SYNC_FETCH_MAX_BYTES = 5 * 1024 * 1024
+
+const SYNC_TEXT_MIME_TYPES = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+  "application/xml",
+  "text/xml",
+])
+
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function sniffBinaryMime(bytes: Buffer): { mimeType: string; ext: string } | undefined {
+  if (bytes.length >= 5 && bytes.subarray(0, 5).toString("latin1") === "%PDF-") {
+    return { mimeType: "application/pdf", ext: "pdf" }
+  }
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { mimeType: "image/png", ext: "png" }
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mimeType: "image/jpeg", ext: "jpg" }
+  }
+  return undefined
+}
 
 interface SyncSourceRow {
   id: string
@@ -478,42 +518,142 @@ export class SyncDataSourceService {
     const pageOutcomeByUri = new Map<string, SyncPageOutcome>()
 
     const submitPage = async (pageUrl: URL): Promise<void> => {
+      const failPage = (
+        uri: string,
+        failureKind: SyncPageFailureKind,
+        detail: string,
+      ): void => {
+        const outcome: SyncPageOutcome = {
+          uri,
+          status: "failed",
+          failureKind,
+          detail: detail.slice(0, 200),
+        }
+        pages.push(outcome)
+        pageOutcomeByUri.set(pageUrl.toString(), outcome)
+        pageOutcomeByUri.set(uri, outcome)
+      }
       try {
         const fetched = await fetchSingleUrl(pageUrl, fetchOptions)
         runOptions.assertCurrentClaim?.()
-        const mimeType = fetched.mimeType.toLowerCase()
-        const raw = fetched.buffer.toString("utf8")
-        const isHtml = mimeType.includes("html")
-        const content = isHtml ? htmlToText(raw) : raw
-        if (content.trim().length === 0) {
-          pages.push({
-            uri: fetched.url.toString(),
-            status: "failed",
-            failureKind: "empty",
-            detail: "empty content",
-          })
-          pageOutcomeByUri.set(fetched.url.toString(), pages[pages.length - 1])
+        const fetchedUri = fetched.url.toString()
+        const mimeType = fetched.mimeType.split(";")[0].trim().toLowerCase()
+        const isHtml =
+          mimeType === "text/html" ||
+          mimeType === "application/xhtml+xml" ||
+          mimeType.includes("html")
+        const isText = !isHtml && SYNC_TEXT_MIME_TYPES.has(mimeType)
+
+        const rawLastSegment = fetched.url.pathname.split("/").filter(Boolean).pop() ?? ""
+        const decodedLastSegment = safeDecodeSegment(rawLastSegment)
+        const urlExt = /\.[a-z0-9]{1,8}$/i.exec(decodedLastSegment)?.[0].toLowerCase() ?? ""
+        // url_fetcher.ts defaults unknown MIME types on extensionless URLs to ".html";
+        // avoid mistaking that synthetic suffix for a server-declared HTML file.
+        const effectiveFileName =
+          !isHtml && !isText && !urlExt && fetched.fileName.toLowerCase().endsWith(".html")
+            ? fetched.fileName.slice(0, -5)
+            : fetched.fileName
+
+        const conflict = detectTypeConflict(effectiveFileName, fetched.buffer)
+        if (conflict) {
+          failPage(fetchedUri, "type_conflict", conflict.message)
           return
         }
+
+        let submissionInput: {
+          content: string
+          mimeType: string
+          rawContent?: Buffer
+          fileName?: string
+        }
+
+        if (isHtml || isText) {
+          const decoded = decodeResponseBytes(fetched.buffer, fetched.charset, isHtml)
+          if (decoded.hasNullByte || decoded.hasReplacementChar) {
+            failPage(
+              fetchedUri,
+              "decode_error",
+              `failed to decode response as ${decoded.encoding}`,
+            )
+            return
+          }
+          const content = isHtml ? extractHtmlMarkdown(decoded.text) : decoded.text
+          if (content.trim().length === 0) {
+            failPage(fetchedUri, "empty", "empty content")
+            return
+          }
+          if (content.length > SYNC_MAX_EXTRACTED_CHARS) {
+            failPage(
+              fetchedUri,
+              "content_too_large",
+              `extracted content length ${content.length} exceeds max ${SYNC_MAX_EXTRACTED_CHARS}`,
+            )
+            return
+          }
+          submissionInput = {
+            content,
+            mimeType: isHtml ? "text/markdown" : mimeType,
+          }
+        } else {
+          if (fetched.buffer.length === 0) {
+            failPage(fetchedUri, "empty", "empty content")
+            return
+          }
+          const sniffed = sniffBinaryMime(fetched.buffer)
+          const isGenericBinaryMime =
+            mimeType === "application/octet-stream" || mimeType === "binary/octet-stream"
+          const hasSupportedUrlExt =
+            urlExt.length > 0 && SUPPORTED_DOCUMENT_EXTENSIONS.includes(urlExt)
+          if (isGenericBinaryMime && !hasSupportedUrlExt && !sniffed) {
+            failPage(
+              fetchedUri,
+              "unsupported_type",
+              `unsupported binary type: ${mimeType}`,
+            )
+            return
+          }
+          const binaryMimeType = isGenericBinaryMime && !hasSupportedUrlExt && sniffed
+            ? sniffed.mimeType
+            : mimeType
+          const binaryFileName = isGenericBinaryMime && !hasSupportedUrlExt && sniffed && !urlExt
+            ? `${effectiveFileName || "file"}.${sniffed.ext}`
+            : effectiveFileName
+          try {
+            selectParserRoute({ fileName: binaryFileName, mimeType: binaryMimeType })
+          } catch (routeError) {
+            failPage(
+              fetchedUri,
+              "unsupported_type",
+              routeError instanceof Error ? routeError.message : String(routeError),
+            )
+            return
+          }
+          submissionInput = {
+            content: "",
+            rawContent: fetched.buffer,
+            fileName: binaryFileName,
+            mimeType: binaryMimeType,
+          }
+        }
+
         const submission: IngestionSubmission = this.options.lifecycle.submit({
           // LO-15: derived ingestion continues the sync run's trace.
           ...(runOptions.trace ? { trace: runOptions.trace } : {}),
           title: fetched.title ?? fetched.url.hostname,
-          content,
-          mimeType: isHtml ? "text/plain" : mimeType,
+          ...submissionInput,
           knowledgeBaseId: source.knowledgeBaseId,
           // Re-syncing the SAME resource with changed content is a new
           // version of that resource — never a detached document.
           versionIntent: "new_version",
           sourceIdentity: {
             kind: "url",
-            uriOrExternalId: fetched.url.toString(),
+            uriOrExternalId: fetchedUri,
             namespace: "sync",
             tenantId,
           },
         })
         pages.push({
-          uri: fetched.url.toString(),
+          uri: fetchedUri,
           status: submission.status === "unchanged" ? "unchanged" : "submitted",
           documentId: submission.docId,
           version: submission.version,
@@ -522,7 +662,7 @@ export class SyncDataSourceService {
         // outcome — the ledger is keyed by the LISTING URL, so a redirecting
         // page must still link to its content (review M-1).
         pageOutcomeByUri.set(pageUrl.toString(), pages[pages.length - 1])
-        pageOutcomeByUri.set(fetched.url.toString(), pages[pages.length - 1])
+        pageOutcomeByUri.set(fetchedUri, pages[pages.length - 1])
       } catch (error) {
         runOptions.assertCurrentClaim?.()
         if (runOptions.signal?.aborted) {

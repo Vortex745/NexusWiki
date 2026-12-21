@@ -28,6 +28,11 @@
 import { createHash } from "node:crypto"
 import type { RetrievalResult } from "../types"
 import {
+  decodeResponseBytes,
+  extractHtmlMarkdown,
+  extractHtmlText,
+} from "../ingestion/html_extract"
+import {
   fetchSingleUrl,
   UrlPolicyDenyError,
   type FetchOptions,
@@ -75,33 +80,15 @@ export function containsWebUrl(message: string): boolean {
   return /https?:\/\/[^\s<>"'`）)\]}，。；！？、]+/i.test(message)
 }
 
-/** Strip script/style blocks, tags and entities into bounded plain text. */
+/** Strip script/style/boilerplate blocks, tags and entities into bounded Markdown. */
 export function htmlToText(html: string): string {
-  const withoutBlocks = html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<!--[\s\S]*?-->/g, " ")
-  const withBreaks = withoutBlocks
-    .replace(/<\/(p|div|li|tr|h[1-6]|br)>/gi, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-  const text = withBreaks
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#0?39;|&apos;/gi, "'")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-  return text.slice(0, MAX_WEB_CONTENT_CHARS)
+  return extractHtmlMarkdown(html, { maxChars: MAX_WEB_CONTENT_CHARS })
 }
 
 function extractHtmlTitle(html: string): string | undefined {
   const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
   if (!match) return undefined
-  const title = htmlToText(match[1]).slice(0, 200)
+  const title = extractHtmlText(match[1], { maxChars: 200 })
   return title.length > 0 ? title : undefined
 }
 
@@ -263,9 +250,12 @@ export function createWebEvidenceOperations(
           })
           const fetchedAt = now().toISOString()
           const mimeType = fetched.mimeType.toLowerCase()
-          const raw = fetched.buffer.toString("utf8")
-          const isHtml = mimeType.includes("html") || mimeType.includes("xml")
-          const content = isHtml ? htmlToText(raw) : raw.slice(0, MAX_WEB_CONTENT_CHARS)
+          const isHtml = mimeType.includes("html")
+          const isXml = mimeType.includes("xml")
+          const raw = decodeResponseBytes(fetched.buffer, fetched.charset, isHtml).text
+          const content = isHtml
+            ? extractHtmlMarkdown(raw, { maxChars: MAX_WEB_CONTENT_CHARS })
+            : raw.slice(0, MAX_WEB_CONTENT_CHARS)
           if (content.trim().length === 0) {
             notes.push(`empty content: ${url.hostname}`)
             continue
@@ -273,7 +263,9 @@ export function createWebEvidenceOperations(
           results.push(
             webRetrievalResult({
               url: fetched.url.toString(),
-              title: fetched.title ?? (isHtml ? extractHtmlTitle(raw) ?? url.hostname : url.hostname),
+              title:
+                fetched.title ??
+                (isHtml || isXml ? extractHtmlTitle(raw) ?? url.hostname : url.hostname),
               content,
               fetchedAt,
             })

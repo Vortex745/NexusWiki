@@ -4,6 +4,9 @@ import type {
   NormalizedBlockType,
 } from "../../types"
 
+const HEADING = /^(#{1,6})\s+(\S.*?)\s*$/
+const CODE_FENCE_START = /^(`{3,})([^`]*)$/
+
 function blockId(
   documentId: string,
   index: number,
@@ -84,7 +87,7 @@ export function normalizeMarkItDown(
       continue
     }
 
-    const heading = /^(#{1,6})\s+(.+?)\s*$/.exec(line)
+    const heading = HEADING.exec(line)
     if (heading) {
       const level = heading[1].length
       const text = heading[2].trim()
@@ -100,20 +103,26 @@ export function normalizeMarkItDown(
       continue
     }
 
-    const fence = /^```\s*([\w.+-]*)\s*$/.exec(line)
+    const fence = CODE_FENCE_START.exec(line)
     if (fence) {
+      const info = fence[2].trim()
+      const language = /^([\w.+-]+)(?:\s|$)/.exec(info)?.[1]
+      const fenceEnd = new RegExp("^`{" + fence[1].length + ",}\\s*$")
       const content: string[] = []
       index += 1
-      while (index < lines.length && !/^```\s*$/.test(lines[index])) {
+      while (index < lines.length && !fenceEnd.test(lines[index])) {
         content.push(lines[index])
         index += 1
       }
       if (index >= lines.length) {
         throw new Error("malformed MarkItDown output: unclosed fenced code block")
       }
-      addBlock("code", content.join("\n"), {
-        metadata: fence[1] ? { language: fence[1] } : {},
-      })
+      const codeText = content.join("\n")
+      if (codeText.trim()) {
+        addBlock("code", codeText, {
+          metadata: language ? { language } : {},
+        })
+      }
       index += 1
       continue
     }
@@ -137,8 +146,8 @@ export function normalizeMarkItDown(
     while (
       index < lines.length &&
       lines[index].trim() &&
-      !/^(#{1,6})\s+/.test(lines[index]) &&
-      !lines[index].startsWith("```") &&
+      !HEADING.test(lines[index]) &&
+      !CODE_FENCE_START.test(lines[index]) &&
       !isTableStart(lines, index)
     ) {
       paragraph.push(lines[index].trim())

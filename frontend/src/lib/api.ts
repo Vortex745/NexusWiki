@@ -2074,17 +2074,125 @@ export interface SyncDataSourcePayload {
   createdAt: string
 }
 
-export interface SyncRunReportPayload {
-  dataSourceId: string
-  kind: "url" | "sitemap"
-  pages: Array<{
-    uri: string
-    status: "submitted" | "unchanged" | "failed"
-    detail?: string
-    documentId?: string
-    version?: number
-  }>
-  truncated?: boolean
+export type SyncPageFailureKind =
+  | "timeout"
+  | "rate_limit"
+  | "invalid_url"
+  | "policy_denied"
+  | "http_error"
+  | "network"
+  | "empty"
+  | "unsupported_type"
+  | "type_conflict"
+  | "content_too_large"
+  | "decode_error"
+
+export interface SyncRunPayload {
+  id: string
+  sourceId: string
+  tenantId: string
+  trigger: "manual" | "schedule"
+  status: "pending" | "running" | "completed" | "failed"
+  summary: string | null
+  error: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SyncRunPagePayload {
+  runId: string
+  uri: string
+  status: "submitted" | "unchanged" | "failed" | "missing"
+  failureKind: SyncPageFailureKind | null
+  detail: string | null
+  documentId: string | null
+  version: number | null
+  createdAt: string
+}
+
+export interface SyncRunDetailPayload {
+  run: SyncRunPayload
+  pages: SyncRunPagePayload[]
+}
+
+export const SYNC_PAGE_STATUS_LABELS: Record<SyncRunPagePayload["status"], string> = {
+  submitted: "已提交",
+  unchanged: "无变化",
+  failed: "失败",
+  missing: "已消失",
+}
+
+export const SYNC_FAILURE_KIND_LABELS: Record<SyncPageFailureKind, string> = {
+  timeout: "请求超时",
+  rate_limit: "请求限流",
+  invalid_url: "地址无效",
+  policy_denied: "策略拒绝",
+  http_error: "HTTP 错误",
+  network: "网络异常",
+  empty: "内容为空",
+  unsupported_type: "不支持的类型",
+  type_conflict: "类型冲突",
+  content_too_large: "超出体积上限",
+  decode_error: "编码异常",
+}
+
+export function formatSyncPageStatus(status: string): string {
+  return Object.hasOwn(SYNC_PAGE_STATUS_LABELS, status)
+    ? SYNC_PAGE_STATUS_LABELS[status as SyncRunPagePayload["status"]]
+    : status
+}
+
+export function formatSyncFailureKind(kind: string): string {
+  return Object.hasOwn(SYNC_FAILURE_KIND_LABELS, kind)
+    ? SYNC_FAILURE_KIND_LABELS[kind as SyncPageFailureKind]
+    : kind
+}
+
+const SYNC_SUMMARY_PATTERN =
+  /^submitted=(\d+)\s+unchanged=(\d+)\s+failed=(\d+)(?:\s+missing=(\d+))?(?:\s+\(([^)]+)\))?$/
+
+export function formatSyncSummary(summary: string | null): string | null {
+  if (!summary) return null
+  const trimmed = summary.trim()
+  if (!trimmed) return null
+  if (trimmed === "no pages read") return "未读取到页面"
+
+  const match = SYNC_SUMMARY_PATTERN.exec(trimmed)
+  if (!match) return trimmed
+
+  const [, submitted, unchanged, failed, missing, rawBreakdown] = match
+  const parts = [
+    `已提交 ${submitted}`,
+    `无变化 ${unchanged}`,
+    `失败 ${failed}`,
+  ]
+  if (missing !== undefined) {
+    parts.push(`已消失 ${missing}`)
+  }
+
+  let breakdownText = ""
+  if (rawBreakdown) {
+    const tokens = rawBreakdown.trim().split(/\s+/)
+    const formattedTokens: string[] = []
+    for (const token of tokens) {
+      const pair = /^([a-z0-9_]+)=(\d+)$/i.exec(token)
+      if (!pair) return trimmed
+      formattedTokens.push(`${formatSyncFailureKind(pair[1])} ${pair[2]}`)
+    }
+    if (formattedTokens.length > 0) {
+      breakdownText = `（${formattedTokens.join("、")}）`
+    }
+  }
+
+  return `${parts.join(" · ")}${breakdownText}`
+}
+
+export function formatSyncTimestamp(iso: string | null): string | null {
+  if (!iso) return null
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const pad = (value: number) => String(value).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 export async function fetchSyncSources(kbId: string): Promise<SyncDataSourcePayload[]> {
@@ -2142,16 +2250,45 @@ export async function deleteSyncSource(id: string): Promise<void> {
   }
 }
 
-export async function runSyncSource(id: string): Promise<SyncRunReportPayload> {
-  const response = await apiFetch(`/sync-data-sources/${encodeURIComponent(id)}/run`, {
+export async function fetchSyncRunDetail(
+  sourceId: string,
+  runId: string,
+): Promise<SyncRunDetailPayload> {
+  const response = await apiFetch(
+    `/sync-data-sources/${encodeURIComponent(sourceId)}/runs/${encodeURIComponent(runId)}`,
+  )
+  const body = (await response.json().catch(() => ({}))) as {
+    run?: SyncRunPayload
+    pages?: SyncRunPagePayload[]
+    error?: string
+  }
+  if (!response.ok || !body.run) {
+    throw new Error(body.error || `同步详情读取失败 (${response.status})`)
+  }
+  return {
+    run: body.run,
+    pages: Array.isArray(body.pages) ? body.pages : [],
+  }
+}
+
+export async function runSyncSource(sourceId: string): Promise<SyncRunDetailPayload> {
+  const response = await apiFetch(`/sync-data-sources/${encodeURIComponent(sourceId)}/run`, {
     method: "POST",
   })
   const body = (await response.json().catch(() => ({}))) as {
-    report?: SyncRunReportPayload
+    run?: SyncRunPayload
     error?: string
   }
-  if (!response.ok || !body.report) {
+  if (!response.ok || !body.run) {
     throw new Error(body.error || `同步执行失败 (${response.status})`)
   }
-  return body.report
+  try {
+    const detail = await fetchSyncRunDetail(sourceId, body.run.id)
+    return {
+      run: detail.run ?? body.run,
+      pages: Array.isArray(detail.pages) ? detail.pages : [],
+    }
+  } catch {
+    return { run: body.run, pages: [] }
+  }
 }
