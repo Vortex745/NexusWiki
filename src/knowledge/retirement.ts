@@ -53,6 +53,26 @@ export const CLEANUP_OPS = [
   "cleanup_images",
 ] as const
 
+export function enqueueMissingCleanupTasks(
+  db: DB,
+  taskRepo: TaskRepo,
+  docIds: string[],
+  payload: Record<string, unknown> = {}
+): number {
+  const exists = db.prepare(
+    `SELECT 1 FROM task_pending_ops WHERE doc_id = ? AND op = ? LIMIT 1`
+  )
+  let count = 0
+  for (const docId of docIds) {
+    for (const op of CLEANUP_OPS) {
+      if (exists.get(docId, op)) continue
+      taskRepo.enqueue({ docId, op, payload })
+      count++
+    }
+  }
+  return count
+}
+
 export interface RetirementResult {
   sourceId: string
   tenantId: string
@@ -147,7 +167,7 @@ export class RetirementServiceImpl implements RetirementService {
       // Idempotent path (spec L1581): no new tombstone, no transition, but
       // still enqueue any missing cleanup tasks (handles interrupted prior
       // retire between the transition and the enqueue).
-      const enqueued = this.enqueueMissingCleanupTasks(docIds)
+      const enqueued = enqueueMissingCleanupTasks(this.db, this.taskRepo, docIds)
       this.enqueueWikiRetraction(sourceId, tenantId, docIds, trace)
       return {
         sourceId,
@@ -178,7 +198,7 @@ export class RetirementServiceImpl implements RetirementService {
 
     // Step 3: enqueue cleanup tasks. Outside the transaction — even if this
     // fails, the Source is already retired (safety property, spec L1577).
-    const enqueued = this.enqueueMissingCleanupTasks(docIds)
+    const enqueued = enqueueMissingCleanupTasks(this.db, this.taskRepo, docIds)
 
     this.enqueueWikiRetraction(sourceId, tenantId, docIds, trace)
 
@@ -251,35 +271,5 @@ export class RetirementServiceImpl implements RetirementService {
        ORDER BY activation_order ASC, doc_id ASC`
     ).all(sourceId, tenantId) as { doc_id: string }[]
     return rows.map(r => r.doc_id)
-  }
-
-  /**
-   * For each (docId, op) pair, enqueue a cleanup task if and only if no
-   * task already exists for that pair (any status). This is the idempotent
-   * enqueue gate (spec L1576 "enqueue idempotent cleanup"). Returns the
-   * count of newly enqueued tasks.
-   *
-   * Idempotency check is "any task exists" rather than "pending/running
-   * task exists" so that completed or dead-lettered cleanups are NOT
-   * retried by a re-retire call. A dead-lettered cleanup requires manual
-   * intervention; silently re-enqueuing would mask the underlying failure.
-   */
-  private enqueueMissingCleanupTasks(docIds: string[]): number {
-    let count = 0
-    for (const docId of docIds) {
-      for (const op of CLEANUP_OPS) {
-        if (this.hasTask(docId, op)) continue
-        this.taskRepo.enqueue({ docId, op, payload: {} })
-        count++
-      }
-    }
-    return count
-  }
-
-  private hasTask(docId: string, op: string): boolean {
-    const row = this.db.prepare(
-      `SELECT 1 FROM task_pending_ops WHERE doc_id = ? AND op = ? LIMIT 1`
-    ).get(docId, op)
-    return !!row
   }
 }

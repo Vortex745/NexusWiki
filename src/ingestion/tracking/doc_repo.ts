@@ -1,4 +1,5 @@
 import type { DB } from "./db"
+import { cleanupAuthorization, type CleanupAuthorization, type CleanupAuthorizationRow } from "./cleanup_authorization"
 import type { Document, DocumentStatus } from "../../types"
 import { defaultKnowledgeBaseId } from "../../types/knowledge_base"
 
@@ -108,6 +109,8 @@ export interface DocumentVersionInfo {
   contentHash: string
   active: boolean
 }
+
+export type { CleanupAuthorization } from "./cleanup_authorization"
 
 /**
  * The policy's acceptance of a passed gate, stored alongside (never inside)
@@ -452,11 +455,47 @@ export class DocumentRepo {
        FROM documents d
        JOIN task_pending_ops t ON t.doc_id = d.doc_id
        WHERE d.source_id = ? AND d.content_hash = ?
+         AND t.op = 'ingest'
          AND t.status IN ('pending', 'running')
        ORDER BY d.version DESC
        LIMIT 1`
     ).get(sourceId, contentHash) as DocumentRow | undefined
     return row ? rowToDocument(row) : null
+  }
+
+  getCleanupAuthorization(docId: string): CleanupAuthorization {
+    const row = this.db.prepare(
+      `SELECT d.doc_id, d.activation_order,
+              s.source_id, s.lifecycle_state, s.canonical_source_id, s.active_doc_id,
+              a.activation_order AS active_activation_order
+       FROM documents d
+       LEFT JOIN sources s ON s.source_id = d.source_id
+       LEFT JOIN documents a ON a.doc_id = s.active_doc_id
+       WHERE d.doc_id = ?`
+    ).get(docId) as CleanupAuthorizationRow | undefined
+    return cleanupAuthorization(row)
+  }
+
+  listSupersededDocIds(sourceId: string): Array<{ docId: string; supersededByDocId: string }> {
+    const rows = this.db.prepare(
+      `SELECT d.doc_id, s.active_doc_id AS superseded_by_doc_id
+       FROM documents d
+       JOIN sources s ON s.source_id = d.source_id
+       JOIN documents a ON a.doc_id = s.active_doc_id
+       WHERE s.source_id = ?
+         AND s.lifecycle_state <> 'retired'
+         AND s.canonical_source_id IS NULL
+         AND s.active_doc_id IS NOT NULL
+         AND d.doc_id <> s.active_doc_id
+         AND d.activation_order IS NOT NULL
+         AND a.activation_order IS NOT NULL
+         AND d.activation_order < a.activation_order
+       ORDER BY d.activation_order ASC, d.doc_id ASC`
+    ).all(sourceId) as Array<{ doc_id: string; superseded_by_doc_id: string }>
+    return rows.map((row) => ({
+      docId: row.doc_id,
+      supersededByDocId: row.superseded_by_doc_id,
+    }))
   }
 
   getNextVersion(sourceId: string): number {

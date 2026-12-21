@@ -15,6 +15,7 @@ import { SpanRepo } from "./tracking/span_repo"
 import { TaskRepo } from "./tracking/task_repo"
 import { WikiStore } from "../wiki/store"
 import { ArtifactCleanupService, isCleanupOperation } from "../knowledge/cleanup"
+import { enqueueMissingCleanupTasks } from "../knowledge/retirement"
 import {
   allowedOperationsFor,
   classifyIngestionError,
@@ -248,8 +249,8 @@ export interface IngestionExecutionResult {
 export interface IngestionCancellationResult {
   docId: string
   taskId: number
-  /** "retired" reports a refused retry/reprocess on a retired source. */
-  status: IngestionTask["status"] | "retired"
+  /** "retired" reports a refused retry/reprocess; "superseded" reports a refused retry. */
+  status: IngestionTask["status"] | "retired" | "superseded"
   changed: boolean
   /**
    * Ticket UT-18: 可解释拒绝原因（changed:false 时）——例如文件型文档缺
@@ -505,6 +506,7 @@ export class IngestionLifecycle {
             },
             preferred?.active?.id ?? null
           )
+          this.enqueueSupersededCleanup(canonicalSource.sourceId)
         }
         source = canonicalSource
       }
@@ -662,6 +664,8 @@ export class IngestionLifecycle {
       }
       this.docRepo.updateStatus(docId, "cancelled")
       this.spanRepo.cancelOpen(docId, this.now().toISOString())
+      const document = this.docRepo.get(docId)
+      if (document) this.enqueueSupersededCleanup(document.sourceId)
       RUNNING_ABORT_CONTROLLERS.get(docId)?.abort()
       return { docId, taskId: task.id, status: "cancelled", changed: true }
     })()
@@ -694,6 +698,17 @@ export class IngestionLifecycle {
       const document = this.docRepo.get(docId)
       if (document && this.docRepo.getSourceLifecycleState(document.sourceId) === "retired") {
         return { docId, taskId: task?.id ?? 0, status: "retired", changed: false }
+      }
+      const auth = this.docRepo.getCleanupAuthorization(docId)
+      if (auth.allowed && auth.reason === "superseded") {
+        return {
+          docId,
+          taskId: task?.id ?? 0,
+          status: "superseded",
+          changed: false,
+          reason:
+            "a newer version is already active; reprocess the active document or upload a new version instead",
+        }
       }
       // Ticket UT-18: a file-based resume re-processes the RETAINED original.
       // Without the original bytes a resume cannot invent them — refuse with
@@ -1014,6 +1029,7 @@ export class IngestionLifecycle {
         // newer active version.
         this.docRepo.activate(task.docId)
         this.docRepo.clearActivationBlock(task.docId)
+        this.enqueueSupersededCleanup(document.sourceId)
         if (this.docRepo.getActive(document.sourceId)?.id === document.id) {
           const wiki = new WikiStore(this.db, this.now)
           if (wiki.enabled(document.tenantId ?? "default", document.knowledgeBaseId ?? "")) {
@@ -1090,6 +1106,7 @@ export class IngestionLifecycle {
         }
         if (nextAttemptAt === null) {
           this.docRepo.updateStatus(task.docId, "failed")
+          this.enqueueSupersededCleanup(document.sourceId)
         }
         // Ticket UT-07/UT-08: persist the machine-readable failure
         // classification so the status API can explain the reason and the
@@ -1155,26 +1172,50 @@ export class IngestionLifecycle {
     }
   }
 
+  private enqueueSupersededCleanup(sourceId: string): void {
+    const superseded = this.docRepo.listSupersededDocIds(sourceId)
+    if (superseded.length === 0) return
+    enqueueMissingCleanupTasks(
+      this.db,
+      this.taskRepo,
+      superseded.map((row) => row.docId),
+      {
+        reason: "superseded",
+        supersededByDocId: superseded[0].supersededByDocId,
+      }
+    )
+  }
+
   private async runCleanup(task: IngestionTask): Promise<IngestionExecutionResult> {
     const document = this.docRepo.get(task.docId)
-    if (!isCleanupOperation(task.op) || !document ||
-      this.docRepo.getSourceLifecycleState(document.sourceId) !== "retired") {
+    if (!isCleanupOperation(task.op) || !document) {
       this.taskRepo.finalize(task.id, "failed", task.executionId)
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
         error: `Unsafe or unsupported cleanup operation: ${task.op}` }
     }
-    if (this.ingestInFlight(task.docId)) {
+    const auth = this.docRepo.getCleanupAuthorization(document.id)
+    if (!auth.allowed) {
+      this.taskRepo.finalize(task.id, "failed", task.executionId)
+      return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
+        error: `Unsafe or unsupported cleanup operation: ${task.op} (${auth.reason})` }
+    }
+    const deferReason = this.ingestInFlight(task.docId)
+      ? "ingest in flight"
+      : task.op === "cleanup_images" && this.taskRepo.hasActiveOp(task.docId, "cleanup_es")
+        ? "waiting for cleanup_es"
+        : null
+    if (deferReason !== null) {
       const nextAttemptAt = new Date(this.now().getTime() + CLEANUP_DEFER_MS).toISOString()
       if (!this.taskRepo.defer(task.id, nextAttemptAt, task.executionId)) {
         return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
           stale: true, error: "superseded by a newer execution" }
       }
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
-        deferred: true, error: "ingest in flight" }
+        deferred: true, error: deferReason }
     }
     try {
       await this.cleanup.run(task.op, document)
-      if (!this.taskRepo.finalize(task.id, "completed", task.executionId)) {
+      if (!this.taskRepo.completeCleanup(task)) {
         throw new Error("cleanup task claim expired")
       }
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: true }

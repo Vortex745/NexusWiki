@@ -94,6 +94,13 @@ export class TaskRepo {
         `SELECT * FROM task_pending_ops
          WHERE status = 'pending'
            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+           AND (op <> 'cleanup_images' OR doc_id NOT IN (
+             SELECT doc_id FROM task_pending_ops
+             WHERE op = 'cleanup_es' AND (
+               status IN ('failed', 'cancelled')
+               OR (status IN ('pending', 'running') AND fail_count > 0)
+             )
+           ))
          ORDER BY id ASC
          LIMIT 1`
       ).get(now) as TaskRow | undefined
@@ -300,19 +307,38 @@ export class TaskRepo {
     return info.changes === 1
   }
 
+  completeCleanup(task: IngestionTask): boolean {
+    return this.db.transaction(() => {
+      if (!this.finalize(task.id, "completed", task.executionId)) return false
+      if (task.op === "cleanup_es") {
+        // Older workers could finish images before ES populated the inventory.
+        this.db.prepare(
+          `UPDATE task_pending_ops SET status = 'pending', next_attempt_at = NULL, fail_count = 0
+           WHERE doc_id = ? AND op = 'cleanup_images' AND status = 'completed'
+             AND EXISTS (SELECT 1 FROM cleanup_image_assets WHERE document_id = ?)`
+        ).run(task.docId, task.docId)
+      }
+      return true
+    })()
+  }
+
   getByDocId(docId: string): IngestionTask | null {
     const row = this.db.prepare(
-      `SELECT * FROM task_pending_ops WHERE doc_id = ? ORDER BY id DESC LIMIT 1`
+      `SELECT * FROM task_pending_ops WHERE doc_id = ? AND op = 'ingest' ORDER BY id DESC LIMIT 1`
     ).get(docId) as TaskRow | undefined
     return row ? rowToTask(row) : null
   }
 
-  hasActiveIngest(docId: string): boolean {
+  hasActiveOp(docId: string, op: string): boolean {
     const row = this.db.prepare(
       `SELECT 1 FROM task_pending_ops
-       WHERE doc_id = ? AND op = 'ingest' AND status IN ('pending', 'running') LIMIT 1`
-    ).get(docId)
+       WHERE doc_id = ? AND op = ? AND status IN ('pending', 'running') LIMIT 1`
+    ).get(docId, op)
     return row !== undefined
+  }
+
+  hasActiveIngest(docId: string): boolean {
+    return this.hasActiveOp(docId, "ingest")
   }
 
   getById(taskId: number): IngestionTask | null {

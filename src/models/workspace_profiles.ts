@@ -103,11 +103,18 @@ export function isWorkspaceTenant(tenantId: string): boolean {
   return tenantId.startsWith(LOCAL_WORKSPACE_TENANT_PREFIX)
 }
 
-/** One physical vector index per private workspace; demo/single keep the shared index. */
-export function chunkIndexNameForTenant(tenantId: string, config: AppConfig): string {
-  if (!isWorkspaceTenant(tenantId)) return resolveChunkIndexName(undefined, config)
+export function workspaceChunkIndexName(tenantId: string): string {
   const suffix = createHash("sha256").update(tenantId).digest("hex").slice(0, 12)
   return `kefu-rag-chunks-${suffix}`
+}
+
+/** One physical vector index per private workspace; demo/single keep the shared index. */
+export function chunkIndexNameForTenant(
+  tenantId: string,
+  config: Pick<AppConfig, "esChunkIndexName">
+): string {
+  if (!isWorkspaceTenant(tenantId)) return resolveChunkIndexName(undefined, config)
+  return workspaceChunkIndexName(tenantId)
 }
 
 export class WorkspaceModelProfileStore {

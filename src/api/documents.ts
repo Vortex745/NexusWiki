@@ -40,6 +40,99 @@ const PROCESSING_STATES = new Set(["pending", "completed", "failed", "cancelled"
 const DEFAULT_PAGE_SIZE = 20
 const MAX_PAGE_SIZE = 100
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function extractPreviewFromEvidence(parserType: string, rawExtraction: string): string {
+  if (parserType === "direct-txt" || parserType === "markitdown" || parserType === "marker") {
+    return rawExtraction.trim()
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawExtraction)
+  } catch {
+    return ""
+  }
+  if (!isPlainObject(parsed)) return ""
+
+  if (parserType === "docreader-pdf") {
+    const markdown = typeof parsed.markdown === "string" ? parsed.markdown.trim() : ""
+    const parts: string[] = markdown ? [markdown] : []
+    if (Array.isArray(parsed.images)) {
+      for (const entry of parsed.images) {
+        if (!isPlainObject(entry) || entry.kind !== "scan" || !isPlainObject(entry.ocr)) continue
+        const ocrText = typeof entry.ocr.text === "string" ? entry.ocr.text.trim() : ""
+        if (ocrText && !markdown.includes(ocrText)) parts.push(ocrText)
+      }
+    }
+    return parts.join("\n\n")
+  }
+
+  if (parserType === "builtin-pdf") {
+    const items: Array<{ page: number; order: number; text: string }> = []
+    const blocks = Array.isArray(parsed.blocks) ? parsed.blocks : []
+    blocks.forEach((entry, index) => {
+      if (!isPlainObject(entry) || typeof entry.text !== "string") return
+      const trimmed = entry.text.trim()
+      if (!trimmed) return
+      items.push({ page: typeof entry.page === "number" ? entry.page : 0, order: index, text: trimmed })
+    })
+    const tables = Array.isArray(parsed.tables) ? parsed.tables : []
+    tables.forEach((entry, index) => {
+      if (!isPlainObject(entry) || typeof entry.markdown !== "string") return
+      const trimmed = entry.markdown.trim()
+      if (!trimmed) return
+      items.push({
+        page: typeof entry.page === "number" ? entry.page : 0,
+        order: blocks.length + index,
+        text: trimmed,
+      })
+    })
+    return items
+      .sort((left, right) => left.page - right.page || left.order - right.order)
+      .map((item) => item.text)
+      .join("\n\n")
+  }
+
+  if (parserType === "ocr-api") {
+    if (!Array.isArray(parsed.batches)) return ""
+    const parts: string[] = []
+    for (const batch of parsed.batches) {
+      if (!isPlainObject(batch) || !isPlainObject(batch.response) || !isPlainObject(batch.response.data)) continue
+      let detail: unknown = batch.response.data.detail
+      if (typeof detail === "string") {
+        try {
+          detail = JSON.parse(detail)
+        } catch {
+          continue
+        }
+      }
+      if (!Array.isArray(detail)) continue
+      const pages = detail
+        .filter(isPlainObject)
+        .sort((left, right) => Number(left.page_id ?? 0) - Number(right.page_id ?? 0))
+      for (const page of pages) {
+        const pageMd = typeof page.page_md === "string" ? page.page_md.trim() : ""
+        if (pageMd) {
+          parts.push(pageMd)
+          continue
+        }
+        if (!Array.isArray(page.textblocks)) continue
+        const blockText = page.textblocks
+          .filter(isPlainObject)
+          .map((block) => (typeof block.text === "string" ? block.text.trim() : ""))
+          .filter(Boolean)
+          .join("\n\n")
+        if (blockText) parts.push(blockText)
+      }
+    }
+    return parts.join("\n\n")
+  }
+
+  return ""
+}
+
 function accessContext(res: Response): AccessContext {
   return (res.locals.accessContext as AccessContext | undefined) ?? singleTenantAccessContext()
 }
@@ -187,6 +280,11 @@ export function createDocumentsRouter(options: {
     allowedGroups.length === 0 ||
     allowedGroups.some((group) => context.groups.includes(group))
 
+  const isSuperseded = (docId: string): boolean => {
+    const auth = documentRepo.getCleanupAuthorization(docId)
+    return auth.allowed && auth.reason === "superseded"
+  }
+
   router.get("/documents/:docId", (req: Request, res: Response) => {
     const context = accessContext(res)
     const docId = String(req.params.docId)
@@ -324,15 +422,24 @@ export function createDocumentsRouter(options: {
         available = false
       }
     }
+    if (!available && extractionEvidenceRepo) {
+      const evidence = extractionEvidenceRepo.get(docId, doc.version)
+      if (evidence?.valid) {
+        text = extractPreviewFromEvidence(evidence.artifact.parserType, evidence.artifact.rawExtraction)
+        available = text.length > 0
+      }
+    }
     // Bounded preview — the full text belongs to the document service, not a
     // dialog pane.
     if (available && text.length > 20_000) {
       text = `${text.slice(0, 20_000)}\n\n…（预览仅显示前 20,000 字符）`
     }
     if (!available) {
-      reason = doc.mimeType === "application/pdf"
-        ? "无法预览：该 PDF 没有可提取的文本层（扫描件需要 mineru 等 OCR 解析能力）。"
-        : "无法预览：该版本的文本内容不可用（可能已随删除清理，或解析未产出文本）。"
+      reason = isSuperseded(docId)
+        ? "无法预览：该历史版本已被新版本取代，索引已清理且未保留可预览文本。"
+        : doc.mimeType === "application/pdf"
+          ? "无法预览：该 PDF 没有可提取的文本层（扫描件需要 mineru 等 OCR 解析能力）。"
+          : "无法预览：该版本的文本内容不可用（可能已随删除清理，或解析未产出文本）。"
     }
     res.json({ available, ...(available ? { text } : { reason }) })
   })
@@ -361,11 +468,20 @@ export function createDocumentsRouter(options: {
     }
     const chunk = await chunkReader.get(docId, chunkId).catch(() => null)
     if (!chunk || !groupVisible(chunk.allowedGroups, context)) {
-      // The chunk text is gone (retired cleanup) or not authorized — the
-      // citation stays traceable through the document version view.
+      const active = version?.active ?? false
+      const superseded = isSuperseded(docId)
       res.status(410).json({
-        error: "chunk content unavailable (retired or not indexed)",
-        document: { docId, title: doc.title, version: doc.version, retired },
+        error: superseded
+          ? "chunk content unavailable (superseded by a newer version)"
+          : "chunk content unavailable (retired or not indexed)",
+        document: {
+          docId,
+          title: doc.title,
+          version: doc.version,
+          active,
+          retired,
+          ...(superseded ? { superseded: true } : {}),
+        },
       })
       return
     }
