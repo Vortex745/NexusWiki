@@ -36,6 +36,11 @@
 
 import { lookup as dnsLookup } from "node:dns/promises"
 import {
+  decodeResponseBytes,
+  extractHtmlText,
+  parseContentTypeCharset,
+} from "./html_extract"
+import {
   checkUrl,
   REDIRECT_POLICY,
   type HostResolver,
@@ -53,6 +58,7 @@ export interface FetchedUrl {
   url: URL
   buffer: Buffer
   mimeType: string
+  charset?: string
   fileName: string
   title?: string
 }
@@ -238,12 +244,21 @@ export async function fetchSingleUrl(
       throw err
     }
     clearTimeout(timer)
+    const contentTypeHeader = response.headers.get("content-type")
+    const charset = parseContentTypeCharset(contentTypeHeader)
     const mimeType =
-      response.headers.get("content-type")?.split(";")[0]?.trim() ||
+      contentTypeHeader?.split(";")[0]?.trim() ||
       guessMimeFromUrl(currentUrl)
     const fileName = deriveFileName(currentUrl, mimeType)
-    const title = extractHtmlTitle(buffer, mimeType)
-    return { url: currentUrl, buffer, mimeType, fileName, title }
+    const title = extractHtmlTitle(buffer, mimeType, charset)
+    return {
+      url: currentUrl,
+      buffer,
+      mimeType,
+      ...(charset ? { charset } : {}),
+      fileName,
+      title,
+    }
   }
 }
 
@@ -445,11 +460,15 @@ function mimeToExtension(mimeType: string): string {
   return map[base] || "html"
 }
 
-function extractHtmlTitle(buffer: Buffer, mimeType: string): string | undefined {
+function extractHtmlTitle(
+  buffer: Buffer,
+  mimeType: string,
+  charset?: string,
+): string | undefined {
   if (!mimeType.includes("html")) return undefined
-  const text = buffer.toString("utf8").slice(0, 8192) // 只看前 8KB，title 通常在 head
-  const match = /<title[^>]*>([^<]*)<\/title>/i.exec(text)
+  const decoded = decodeResponseBytes(buffer, charset, true, 8192)
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(decoded.text)
   if (!match) return undefined
-  const title = match[1].trim()
+  const title = extractHtmlText(match[1], { maxChars: 200 })
   return title || undefined
 }
