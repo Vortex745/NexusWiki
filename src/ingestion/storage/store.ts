@@ -1,15 +1,21 @@
-import { type Client } from "@elastic/elasticsearch"
+import { type Client, type estypes } from "@elastic/elasticsearch"
 import { type OpenAI } from "openai"
 import { setTimeout as delay } from "node:timers/promises"
 import type { Driver } from "neo4j-driver"
 import type { Chunk, Entity, Wikilink } from "../../types"
-import { loadConfig, resolveChunkIndexName } from "../../config"
+import { loadConfig, resolveChunkIndexName, type PhysicalChunkIndex } from "../../config"
 import {
   createElasticsearchClient,
   createOpenAIClient,
   openaiClientOptions,
 } from "../../clients"
 import { getDriver } from "../../graph"
+
+import { parseWorkspaceChunkIndex, workspaceIndexForHash } from "../../models/workspace_profiles"
+import {
+  CHUNK_ANALYSIS_SETTINGS, CHUNK_METADATA_FLOAT_PROPERTIES, chunkMapping, inspectChunkIndex,
+} from "./chunk_index_schema"
+export { CHUNK_METADATA_FLOAT_LEAF_PATHS, CHUNK_METADATA_FLOAT_PROPERTIES } from "./chunk_index_schema"
 
 const DEFAULT_CHUNK_BATCH_SIZE = 64
 const DEFAULT_EMBEDDING_BATCH_MAX_BYTES = 150 * 1024
@@ -102,73 +108,6 @@ class EmbeddingRequestGate {
     }
   }
 }
-const CHUNK_KEYWORD_PROPERTIES = {
-  kind: { type: "keyword" as const },
-  parentId: { type: "keyword" as const },
-  childrenIds: { type: "keyword" as const },
-  tenantId: { type: "keyword" as const },
-  allowedGroups: { type: "keyword" as const },
-  knowledgeBaseId: { type: "keyword" as const },
-}
-
-/**
- * Explicit `float` leaves for fractional-capable numeric values inside chunk
- * metadata (pdf parser output: per-block font size, table-overlap boxes).
- * Dynamic mapping pins the first-seen shape, so a document whose values are
- * all whole numbers pins `long` and fractional values from later documents
- * are silently truncated on ingest — JSON cannot carry a "56.0" literal to
- * keep the shapes uniform. Integer-constructed neighbors
- * (page/index/headingLevel) cannot conflict with themselves and stay
- * dynamic. Keep in sync with CHUNK_METADATA_FLOAT_LEAF_PATHS.
- */
-export const CHUNK_METADATA_FLOAT_PROPERTIES = {
-  normalizedBlocks: {
-    type: "object" as const,
-    properties: {
-      boundingBox: { type: "float" as const },
-      metadata: {
-        type: "object" as const,
-        properties: {
-          fontSize: { type: "float" as const },
-          overlapsTable: {
-            type: "object" as const,
-            properties: {
-              bbox: { type: "float" as const },
-            },
-          },
-        },
-      },
-    },
-  },
-}
-
-/**
- * Live-mapping paths (below `metadata`) that must be mapped `float`. A leaf
- * that is missing receives an additive mapping repair. A leaf pinned to a
- * different type requires migration; never attempt an unsupported conversion.
- */
-export const CHUNK_METADATA_FLOAT_LEAF_PATHS = [
-  ["normalizedBlocks", "metadata", "fontSize"],
-  ["normalizedBlocks", "metadata", "overlapsTable", "bbox"],
-  ["normalizedBlocks", "boundingBox"],
-] as const
-
-/** A mapping node as returned by indices.getMapping, narrowed for walking. */
-interface MappingNode {
-  type?: string
-  properties?: Record<string, MappingNode>
-}
-
-/** Type of the mapping leaf at `path` below `node`, or undefined if unmapped. */
-function mappingLeafType(node: MappingNode | undefined, path: readonly string[]): string | undefined {
-  let current: MappingNode | undefined = node
-  for (const key of path) {
-    current = current?.properties?.[key]
-    if (!current) return undefined
-  }
-  return current?.type
-}
-
 /**
  * T21 Knowledge persistence deep module dependencies.
  *
@@ -205,7 +144,7 @@ export class ESStore {
   private embeddingClient: OpenAI
   private embeddingModel: string
   private embeddingDimensions: number
-  private indexName: string
+  private indexName: PhysicalChunkIndex
   private chunkBatchSize: number
   private embeddingBatchMaxBytes: number
   private ensureIndexPromise?: Promise<void>
@@ -262,93 +201,59 @@ export class ESStore {
     // Concurrent ingestion tasks share one ESStore; memoize the in-flight
     // verification so parallel storeChunks() calls don't race each other
     // into a double indices.create. Cleared on failure so retries re-verify.
-    this.ensureIndexPromise ??= this.verifyOrCreateIndex().catch((error) => {
+    this.ensureIndexPromise ??= this.verifyOrCreateIndex(true).catch((error) => {
       this.ensureIndexPromise = undefined
       throw error
     })
     return this.ensureIndexPromise
   }
 
-  private async verifyOrCreateIndex(): Promise<void> {
-    const exists = await this.client.indices.exists({ index: this.indexName })
-    if (exists) {
-      const mapping = await this.client.indices.getMapping({ index: this.indexName })
-      const embedding = mapping[this.indexName]?.mappings.properties?.embedding as
-        | { dims?: number }
-        | undefined
-      if (embedding?.dims !== this.embeddingDimensions) {
-        throw new Error(
-          `Elasticsearch index ${this.indexName} has ${embedding?.dims ?? "unknown"} embedding dimensions; expected ${this.embeddingDimensions}`
-        )
+  private async verifyOrCreateIndex(create: boolean): Promise<void> {
+    const index = this.indexName
+    const { indices } = this.client
+    const workspace = parseWorkspaceChunkIndex(index)
+    if (create && !await indices.exists({ index })) {
+      if (workspace?.generation === "cjk1") {
+        const legacy = workspaceIndexForHash(workspace.hash, "legacy")
+        if (await indices.exists({ index: legacy })) {
+          throw new Error(JSON.stringify({ code: "LEGACY_CHUNK_INDEX", phase: "preflight",
+            source: legacy, target: index, action: "preview_migration" }))
+        }
       }
-      const properties = mapping[this.indexName]?.mappings.properties ?? {}
-      const metadataMapping = (properties as { metadata?: unknown }).metadata as
-        | MappingNode
-        | undefined
-      const conflicts = CHUNK_METADATA_FLOAT_LEAF_PATHS.filter((path) => {
-        const type = mappingLeafType(metadataMapping, path)
-        return type !== undefined && type !== "float"
-      })
-      if (conflicts.length) {
-        throw new Error(`Elasticsearch index ${this.indexName}: migration required for ${
-          conflicts.map((path) => `metadata.${path.join(".")}`).join(", ")
-        }; preserve the source and migrate to a new float-mapped index before switching ES_CHUNK_INDEX`)
-      }
-      if (Object.keys(CHUNK_KEYWORD_PROPERTIES).some((name) => !(name in properties))) {
-        await this.client.indices.putMapping({
-          index: this.indexName,
-          properties: CHUNK_KEYWORD_PROPERTIES,
+      try {
+        const result = await indices.create({
+          index, settings: { number_of_shards: 1, number_of_replicas: 0, analysis: CHUNK_ANALYSIS_SETTINGS },
+          mappings: chunkMapping(this.embeddingDimensions),
         })
+        if (!result.acknowledged) throw new Error("Chunk index creation unconfirmed")
+        if (typeof indices.get !== "function") return
+      } catch (error) {
+        if (!(error instanceof Error && error.message.includes("resource_already_exists_exception"))) throw error
+        // A concurrent creator won. Validate its actual mapping before using it.
       }
-      // Only missing leaves reach this additive repair; conflicts were
-      // rejected before any mapping writes, preserving the migration source.
-      if (
-        CHUNK_METADATA_FLOAT_LEAF_PATHS.some(
-          (path) => mappingLeafType(metadataMapping, path) !== "float"
-        )
-      ) {
-        await this.client.indices.putMapping({
-          index: this.indexName,
-          properties: {
-            metadata: {
-              type: "object",
-              properties: CHUNK_METADATA_FLOAT_PROPERTIES,
-            },
-          },
-        })
-      }
-      return
     }
 
-    try {
-      await this.client.indices.create({
-        index: this.indexName,
-        settings: { number_of_shards: 1, number_of_replicas: 0 },
-        mappings: {
-          properties: {
-            id: { type: "keyword" },
-            documentId: { type: "keyword" },
-            ...CHUNK_KEYWORD_PROPERTIES,
-            content: { type: "text" },
-            embedding: {
-              type: "dense_vector",
-              dims: this.embeddingDimensions,
-              index: true,
-              similarity: "cosine",
-            },
-            metadata: {
-              type: "object",
-              properties: CHUNK_METADATA_FLOAT_PROPERTIES,
-            },
-          },
-        },
-      })
-    } catch (error) {
-      // Per-store memoization cannot prevent two workers (two lifecycles)
-      // creating the same index concurrently. The loser of that race must
-      // treat the existing index as success, not fail its document.
-      const message = error instanceof Error ? error.message : String(error)
-      if (!message.includes("resource_already_exists_exception")) throw error
+    const state = await inspectChunkIndex(this.client, index, this.embeddingDimensions)
+    if (state.conflicts.length) {
+      const role = workspace ? "private" : index.startsWith("kefu-rag-chunks-eval-") ? "eval" : "business"
+      throw new Error(JSON.stringify({
+        code: "CHUNK_SCHEMA_MISMATCH", phase: "preflight", role, ...state,
+        action: role === "eval" ? "recreate_owned_scope" : "discover_before_migration",
+        preview: ["npm", "run", "migrate:chunks", "--", "--discover", "--report", ".scratch/inventory.json"],
+        rollback: "before_new_writes_only",
+      }))
+    }
+    if (state.missingAdditiveFields.length) {
+      const properties: Record<string, estypes.MappingProperty> = {}
+      for (const key of state.missingAdditiveFields) {
+        if (key.startsWith("metadata.")) {
+          properties.metadata = { type: "object", properties: CHUNK_METADATA_FLOAT_PROPERTIES }
+        } else {
+          properties[key] = { type: "keyword" }
+        }
+      }
+      const response = await indices.putMapping({ index, properties })
+      if (!response.acknowledged) throw new Error("Chunk mapping repair unconfirmed")
     }
   }
 
@@ -367,6 +272,15 @@ export class ESStore {
     // absent capability means there is no persisted index to clean.
     if (typeof client.deleteByQuery !== "function") return
     try {
+      if (!this.ensureIndexPromise) {
+        if (!await this.client.indices.exists({ index: this.indexName })) return
+        // Deletion never creates an index, even if it disappeared after exists().
+        this.ensureIndexPromise ??= this.verifyOrCreateIndex(false).catch(error => {
+          this.ensureIndexPromise = undefined
+          throw error
+        })
+      }
+      await this.ensureIndexPromise
       await client.deleteByQuery({
         index: this.indexName,
         query: { term: { documentId } },
@@ -396,6 +310,7 @@ export class ESStore {
       throw new Error("Chunk access metadata is required")
     }
 
+    await this.ensureIndex()
     const { tenantId, allowedGroups, knowledgeBaseId } = accessMetadata
     this.embeddingGate ??= new EmbeddingRequestGate()
     this.embeddingCooldownUntil ??= 0

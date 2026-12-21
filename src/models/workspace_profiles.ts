@@ -114,9 +114,14 @@ export function parseWorkspaceChunkIndex(name: string): { hash: string; generati
 }
 
 export function workspaceChunkIndexName(
-  tenantId: string, generation: PrivateGeneration = "legacy"
+  tenantId: string, generation: PrivateGeneration = "cjk1"
 ): PhysicalChunkIndex {
   const hash = createHash("sha256").update(tenantId).digest("hex").slice(0, 12)
+  return workspaceIndexForHash(hash, generation)
+}
+
+export function workspaceIndexForHash(hash: string, generation: PrivateGeneration): PhysicalChunkIndex {
+  if (!/^[0-9a-f]{12}$/.test(hash)) throw new Error("Invalid workspace hash")
   return resolveChunkIndexName("kefu-rag-chunks-" + hash + (generation === "legacy" ? "" : PRIVATE_CHUNK_SUFFIX))
 }
 
