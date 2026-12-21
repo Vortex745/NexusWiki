@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express"
 import type { Client } from "@elastic/elasticsearch"
-import { resolveChunkIndexName } from "../config"
+import { resolveChunkIndexName, type PhysicalChunkIndex } from "../config"
 import type { Driver } from "neo4j-driver"
 import { int as neo4jInt } from "neo4j-driver"
 import type { AccessContext } from "../access/context"
@@ -115,17 +115,20 @@ function boundedWeight(raw: unknown): number {
     : 0.5
 }
 
-export function createGraphBrowseRouter(options: {
+export type IndexForTenant = (tenantId: string) => PhysicalChunkIndex
+type ProvenanceIndex =
+  | { indexName?: string; indexForTenant?: never }
+  | { indexForTenant: IndexForTenant; indexName?: never }
+
+export function createGraphBrowseRouter(options: ProvenanceIndex & {
   knowledgeBaseService: KnowledgeBaseService
   /** Absent (bare mounts) → 503: graph browsing needs Neo4j. */
   neo4jDriver?: Driver
   /** Chunk hydration for provenance; absent → provenance reports unavailable. */
   es?: Client
-  indexName?: string
   activeVersionRepo?: ActiveVersionRepository
 }): Router {
   const { knowledgeBaseService, neo4jDriver, es, activeVersionRepo } = options
-  const indexName = resolveChunkIndexName(options.indexName)
   const router = Router()
 
   const requireKb = (req: Request, res: Response): AccessContext | null => {
@@ -171,7 +174,7 @@ export function createGraphBrowseRouter(options: {
     const activeTerms =
       activeDocIds.length > 0 ? [{ terms: { documentId: activeDocIds } }] : []
     const result = await es.search({
-      index: indexName,
+      index: options.indexForTenant?.(context.tenantId) ?? resolveChunkIndexName(options.indexName),
       size: pairs.length,
       query: {
         bool: {

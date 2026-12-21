@@ -13,7 +13,8 @@
 
 import { createHash } from "node:crypto"
 import type { AppConfig, } from "../config"
-import { resolveChunkIndexName } from "../config"
+import { resolveChunkIndexName, type ChunkIndexConfig, type PhysicalChunkIndex } from "../config"
+import { PRIVATE_CHUNK_SUFFIX } from "../ingestion/storage/chunk_index_schema"
 import { readEnvValuesSync } from "../config/env_file"
 import type { DB } from "../ingestion/tracking/db"
 import { LOCAL_WORKSPACE_TENANT_PREFIX } from "../identity/local_users"
@@ -103,16 +104,27 @@ export function isWorkspaceTenant(tenantId: string): boolean {
   return tenantId.startsWith(LOCAL_WORKSPACE_TENANT_PREFIX)
 }
 
-export function workspaceChunkIndexName(tenantId: string): string {
-  const suffix = createHash("sha256").update(tenantId).digest("hex").slice(0, 12)
-  return `kefu-rag-chunks-${suffix}`
+export type PrivateGeneration = "legacy" | "cjk1"
+
+export function parseWorkspaceChunkIndex(name: string): { hash: string; generation: PrivateGeneration } | undefined {
+  const current = name.endsWith(PRIVATE_CHUNK_SUFFIX)
+  const base = current ? name.slice(0, -PRIVATE_CHUNK_SUFFIX.length) : name
+  const hash = /^kefu-rag-chunks-([0-9a-f]{12})$/.exec(base)?.[1]
+  return hash ? { hash, generation: current ? "cjk1" : "legacy" } : undefined
+}
+
+export function workspaceChunkIndexName(
+  tenantId: string, generation: PrivateGeneration = "legacy"
+): PhysicalChunkIndex {
+  const hash = createHash("sha256").update(tenantId).digest("hex").slice(0, 12)
+  return resolveChunkIndexName("kefu-rag-chunks-" + hash + (generation === "legacy" ? "" : PRIVATE_CHUNK_SUFFIX))
 }
 
 /** One physical vector index per private workspace; demo/single keep the shared index. */
 export function chunkIndexNameForTenant(
   tenantId: string,
-  config: Pick<AppConfig, "esChunkIndexName">
-): string {
+  config: ChunkIndexConfig
+): PhysicalChunkIndex {
   if (!isWorkspaceTenant(tenantId)) return resolveChunkIndexName(undefined, config)
   return workspaceChunkIndexName(tenantId)
 }
@@ -184,7 +196,7 @@ export class WorkspaceModelProfileStore {
     )
   }
 
-  chunkIndexName(tenantId: string): string {
+  chunkIndexName(tenantId: string): PhysicalChunkIndex {
     return chunkIndexNameForTenant(tenantId, this.config)
   }
 

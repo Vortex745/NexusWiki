@@ -6,7 +6,7 @@ import { createElasticsearchClient } from "../clients"
 import { loadConfig, resolveChunkIndexName } from "../config"
 import { createDriver } from "../graph"
 import type { DB } from "../ingestion/tracking/db"
-import { isWorkspaceTenant, workspaceChunkIndexName } from "../models/workspace_profiles"
+import { chunkIndexNameForTenant, isWorkspaceTenant, workspaceChunkIndexName } from "../models/workspace_profiles"
 import type { Document } from "../types"
 
 const ASSET_NAME = /^[a-f0-9]{64}\.[a-z0-9]{1,10}$/
@@ -45,23 +45,21 @@ export class ArtifactCleanupService {
     if (this.clients.indexName) {
       return resolveChunkIndexName(this.clients.indexName)
     }
-    const tenantId = document.tenantId ?? "default"
-    if (isWorkspaceTenant(tenantId)) {
-      return workspaceChunkIndexName(tenantId)
-    }
-    return resolveChunkIndexName(undefined, this.clients.es ? undefined : loadConfig())
+    return chunkIndexNameForTenant(document.tenantId ?? "default", { esChunkIndexName: process.env.ES_CHUNK_INDEX })
   }
 
   private imageVerificationIndices(ownIndex: string): string[] {
     if (this.clients.indexName) return [ownIndex]
-    const defaultIndex = resolveChunkIndexName(undefined, this.clients.es ? undefined : loadConfig())
+    const defaultIndex = resolveChunkIndexName(process.env.ES_CHUNK_INDEX)
     const rows = this.db.prepare("SELECT DISTINCT tenant_id FROM sources").all() as Array<{
       tenant_id: string
     }>
     const workspaceIndices = rows
       .map((row) => row.tenant_id)
       .filter((tenantId) => isWorkspaceTenant(tenantId))
-      .map((tenantId) => workspaceChunkIndexName(tenantId))
+      .flatMap((tenantId) => [
+        workspaceChunkIndexName(tenantId, "legacy"), workspaceChunkIndexName(tenantId, "cjk1"),
+      ])
     return [...new Set([ownIndex, defaultIndex, ...workspaceIndices])]
   }
 

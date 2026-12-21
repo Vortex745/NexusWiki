@@ -36,7 +36,7 @@ export function startWorker(options: {
   const lifecycle = createIngestionLifecycle(db, options.tracing ? { tracing: options.tracing } : undefined)
   const wikiStore = new WikiStore(db)
   const wikiEngine = options.wikiChatClient && options.wikiElasticsearch
-    ? new WikiEngine(db, wikiStore, esWikiChunkReader(options.wikiElasticsearch, cfg.esChunkIndexName),
+    ? new WikiEngine(db, wikiStore, esWikiChunkReader(options.wikiElasticsearch, cfg),
       new ModelWikiTopicGenerator(options.wikiChatClient, cfg.openaiChatModel),
       options.tracing)
     : null
