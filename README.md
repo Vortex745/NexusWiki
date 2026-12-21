@@ -165,7 +165,7 @@ npm run build:web
 
 `npm run lint` 只检查 `src/` 下的后端与 agent 代码。存量告警以 `.oxlintrc.json` 里的额度为上限，超出即失败，因此新增违规会被拦下。
 
-`npm run docreader:check` 用于检查已启动的 DocReader；`npm run migrate:chunks -- --source OLD --target NEW --report .tmp/chunk-migration.json` 默认仅预览索引迁移。添加 `--apply` 才执行迁移。`npm run release:promotion-check -- ARTIFACT REVISION` 只校验已有发布凭据；生产启动门禁仍然保留。
+`npm run docreader:check` 用于检查已启动的 DocReader；`npm run release:promotion-check -- ARTIFACT REVISION` 只校验已有发布凭据；生产启动门禁仍然保留。
 
 ## 致谢
 
@@ -188,3 +188,33 @@ npm run build:web
 **如果这个项目对您有帮助，欢迎给我们一个 ⭐️**
 
 </div>
+
+### 本地分块索引迁移
+
+仅用隔离的回环 ES。显式设置 `ES_NODE`、旧共享名 `ES_CHUNK_INDEX` 和已核对的 `ES_MIGRATION_CLUSTER_UUID`。先执行 `npm run migrate:chunks -- --discover --report .scratch/first.json` 获取实存索引。用只读导出的 sources、工作区档案和上次切换记录核对归属及维度。未知库、别名、评测 scope 不参与迁移，先消除影响切换的歧义。共享库由配置选择，私有库从原物理名转到同名加 `-cjk1`，新服务不会回查旧代。
+
+在本地准备 `.scratch/input.json`，替换示例身份。私有行另填 `"role":"private","tenantId":"w-…"`，每行独立给出维度。已符合 cn-cjk-v1 且保留原名的库设 target 等于 source，只冻结和核验。
+
+```json
+{"runId":"local01","clusterUUID":"CLUSTER_UUID","entries":[
+  {"role":"business","source":"biz","target":"biz-cjk1","sourceUUID":"INDEX_UUID","embeddingDimensions":3}
+]}
+```
+
+每次用全新报告路径。逐条确认退出码为 0 后再继续。每个需复制的库单独预览、复制，整个批次只冻结一次。
+
+```sh
+npm run migrate:chunks -- --discover --manifest .scratch/input.json --report .scratch/inventory.json
+npm run migrate:chunks -- --source biz --target biz-cjk1 --dimensions 3 --manifest .scratch/input.json --report .scratch/preview.json
+# 先确认备份、空间及回滚条件，封住所有写入口，排空队列、评测和清理
+npm run migrate:chunks -- --freeze --manifest .scratch/inventory.json --report .scratch/frozen.json
+npm run migrate:chunks -- --source biz --target biz-cjk1 --dimensions 3 --manifest .scratch/frozen.json --apply --report .scratch/biz.json
+# 将 frozen.json 顶层 reports 数组填入各库完整的 verified 报告，另存为 group.json
+npm run migrate:chunks -- --verify --manifest .scratch/group.json --report .scratch/check.json
+```
+
+仅单共享库演练允许省略 manifest 直接 apply，自行冻结。重验已有目标需携带对应的已核验凭证。退出 2 表示输入无效，3 表示冲突或校验失败，4 表示锁、任务或报告状态需人工核对。失败立即停止，按 requestId 查任务和实际 UUID、锁、内容，保留残目标，禁止覆盖、按数量续传或自动解锁。
+
+在双写锁下完成整组核验，停旧进程，用新共享名和新二进制一起重启全部读侧并检查哨兵。确认后由运维单独解目标锁，复核旧源仍锁再放开队列。仅在能证明没有新写、原数据无变化且旧程序可读整组时才允许回切并恢复本轮获取的源锁。已产生新写或结果未知时继续冻结，需前向修复或经验证的补偿。工具不会切流、解锁或删除索引。
+
+切换期间设置 `ES_CHUNK_PAUSE_IMAGE_DELETE=true`，暂停物理删图并保留待重试清单。把仍需检查的旧共享名和其他自定义保留库填入 `ES_CHUNK_RETAINED_INDICES`（逗号分隔）。旧代按 UUID 独立审批退出后同步更新清单，核对清理账号可发现并读取所有相关库，再恢复删图和重试。

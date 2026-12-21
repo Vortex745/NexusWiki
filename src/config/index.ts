@@ -221,14 +221,17 @@ let _config: AppConfig | null = null
 
 export const DEFAULT_ES_CHUNK_INDEX = "kefu-rag-chunks"
 
+export type ChunkIndexConfig = Pick<AppConfig, "esChunkIndexName">
+export type PhysicalChunkIndex = string & { readonly __chunkIndex: unique symbol }
+
 /** Validate a single physical index, never a wildcard or multi-index target. */
-export function resolveChunkIndexName(indexName?: string, config?: Pick<AppConfig, "esChunkIndexName">): string {
+export function resolveChunkIndexName(indexName?: string, config?: ChunkIndexConfig): PhysicalChunkIndex {
   const name = indexName?.trim() || config?.esChunkIndexName?.trim() || DEFAULT_ES_CHUNK_INDEX
   if (name !== name.toLowerCase() || name === "." || name === ".." ||
     /^[-+_]/.test(name) || /[\\/*?"<>|\s,#:]/.test(name) || Buffer.byteLength(name, "utf8") > 255) {
     throw new Error("ES_CHUNK_INDEX must be a valid single lowercase physical index name")
   }
-  return name
+  return name as PhysicalChunkIndex
 }
 
 /**

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { Client } from "@elastic/elasticsearch"
-import { resolveChunkIndexName } from "../config"
+import type { ChunkIndexConfig } from "../config"
+import { chunkIndexNameForTenant } from "../models/workspace_profiles"
 import type OpenAI from "openai"
 import type { DB } from "../ingestion/tracking/db"
 import { DocumentRepo } from "../ingestion/tracking/doc_repo"
@@ -13,19 +14,19 @@ export interface WikiSourceChunk {
 }
 
 export interface WikiChunkReader {
-  list(documentId: string): Promise<WikiSourceChunk[]>
+  list(documentId: string, tenantId: string): Promise<WikiSourceChunk[]>
 }
 
-export function esWikiChunkReader(client: Client, indexName?: string): WikiChunkReader {
-  const index = resolveChunkIndexName(indexName)
+export function esWikiChunkReader(client: Client, config: ChunkIndexConfig): WikiChunkReader {
   return {
-    async list(documentId) {
+    async list(documentId, tenantId) {
+      const index = chunkIndexNameForTenant(tenantId, config)
       const chunks: WikiSourceChunk[] = []
       for (let offset = 0; offset < 10_000; offset += 500) {
         const result = await client.search({
           index, from: offset, size: 500,
           query: { bool: { filter: [
-            { term: { documentId } }, { terms: { kind: ["child", "image"] } },
+            { term: { tenantId } }, { term: { documentId } }, { terms: { kind: ["child", "image"] } },
           ] } },
           sort: [{ "metadata.index": { order: "asc", unmapped_type: "long" } },
             { id: { order: "asc" } }],
@@ -239,7 +240,7 @@ export class WikiEngine {
       document.knowledgeBaseId !== job.knowledgeBaseId ||
       this.documents.getSourceLifecycleState(job.sourceId) === "retired") return
     if (this.documents.getActive(job.sourceId)?.id !== document.id) return
-    const chunks = await this.chunks.list(document.id)
+    const chunks = await this.chunks.list(document.id, job.tenantId)
     if (!chunks.length) return
     const catalog: WikiPage[] = []
     for (let offset = 0; ; offset += 500) {

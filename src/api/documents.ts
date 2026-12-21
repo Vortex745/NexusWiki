@@ -202,19 +202,23 @@ export function createEsChunkReader(es: Client, indexName: string): ChunkReader 
   }
 }
 
-export function createDocumentsRouter(options: {
+export type ChunkReaderFor = (tenantId: string) => ChunkReader
+/** Ticket 13 (DOC-02): chunk reads; absent (bare mounts) → chunk views 503. */
+type ChunkReadOptions =
+  | { chunkReader?: ChunkReader; chunkReaderFor?: never }
+  | { chunkReaderFor: ChunkReaderFor; chunkReader?: never }
+
+export function createDocumentsRouter(options: ChunkReadOptions & {
   documentRepo: DocumentRepo
   knowledgeBaseService: KnowledgeBaseService
   pageIndexRepo: PageIndexRepository
-  /** Ticket 13 (DOC-02): chunk reads; absent (bare mounts) → chunk views 503. */
-  chunkReader?: ChunkReader
   /**
    * Ticket UT-09: durable extraction evidence reads; absent (bare mounts) →
    * the extraction view answers 503 instead of pretending no evidence exists.
    */
   extractionEvidenceRepo?: ExtractionEvidenceRepository
 }): Router {
-  const { documentRepo, knowledgeBaseService, pageIndexRepo, chunkReader, extractionEvidenceRepo } = options
+  const { documentRepo, knowledgeBaseService, pageIndexRepo, extractionEvidenceRepo } = options
   const router = Router()
 
   router.get(
@@ -409,7 +413,8 @@ export function createDocumentsRouter(options: {
       ).replace(/[ \t]+/g, " ").trim()
       available = text.length > 0
     }
-    if (!available && chunkReader) {
+    const chunkReader = !available ? options.chunkReaderFor?.(context.tenantId) ?? options.chunkReader : undefined
+    if (chunkReader) {
       try {
         const children = await chunkReader.listChildChunks(docId, 60)
         text = children
@@ -462,6 +467,7 @@ export function createDocumentsRouter(options: {
     }
     const version = documentRepo.getVersionInfo(docId)
     const retired = documentRepo.getSourceLifecycleState(doc.sourceId) === "retired"
+    const chunkReader = options.chunkReaderFor?.(context.tenantId) ?? options.chunkReader
     if (!chunkReader) {
       res.status(503).json({ error: "chunk index unavailable" })
       return
