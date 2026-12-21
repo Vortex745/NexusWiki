@@ -100,3 +100,97 @@ export async function setUserDisabled(
   if (!body.user) throw new AdminApiError("服务端返回缺少用户状态", response.status)
   return body.user
 }
+
+export type AdminTaskView = "dead_letters" | "failed" | "active"
+export type AdminTaskOpFilter = "all" | "ingest" | "cleanup"
+
+export interface SubQueueStatus {
+  available: boolean
+  pending: number
+  running: number
+  failed: number
+}
+
+export interface AdminTasksOverview {
+  checkedAt: string
+  core: {
+    pending: number
+    running: number
+    failed: number
+    cancelled: number
+    completed: number
+    deadLetters: number
+  }
+  subQueues: {
+    wikiJobs: SubQueueStatus
+    syncRuns: SubQueueStatus
+    pageIndexSummaryJobs: SubQueueStatus
+  }
+}
+
+export interface AdminTaskItem {
+  taskId: number
+  docId: string
+  op: string
+  status: "pending" | "running" | "failed" | "cancelled" | "completed" | null
+  isDeadLetter: boolean
+  failCount: number
+  documentTitle: string | null
+  tenantId: string | null
+  version: number | null
+  sourceLifecycleState: string | null
+  enqueuedAt: string | null
+  claimedAt: string | null
+  nextAttemptAt: string | null
+  failedAt: string | null
+  errorSummary: string | null
+  failureCategory: string | null
+  failureReasonCode: string | null
+  canRequeue: boolean
+  requeueBlockedReason: string | null
+}
+
+export interface AdminTasksPage {
+  items: AdminTaskItem[]
+  page: number
+  pageSize: number
+  total: number
+}
+
+export interface AdminTaskRequeueResult {
+  ok: boolean
+  taskId: number
+  docId: string
+  op: string
+  status: "pending"
+}
+
+export async function fetchAdminTasksOverview(): Promise<AdminTasksOverview> {
+  const response = await apiFetch("/admin/tasks/overview")
+  if (!response.ok) await readError(response, "读取任务队列概览失败")
+  return (await response.json()) as AdminTasksOverview
+}
+
+export async function fetchAdminTasks(params: {
+  view: AdminTaskView
+  op: AdminTaskOpFilter
+  page: number
+  pageSize: number
+}): Promise<AdminTasksPage> {
+  const search = new URLSearchParams()
+  search.set("view", params.view)
+  search.set("op", params.op)
+  search.set("page", String(params.page))
+  search.set("pageSize", String(params.pageSize))
+  const response = await apiFetch(`/admin/tasks?${search.toString()}`)
+  if (!response.ok) await readError(response, "读取任务列表失败")
+  return (await response.json()) as AdminTasksPage
+}
+
+export async function requeueAdminTask(taskId: number): Promise<AdminTaskRequeueResult> {
+  const response = await apiFetch(`/admin/tasks/${taskId}/requeue`, {
+    method: "POST",
+  })
+  if (!response.ok) await readError(response, "重放任务失败")
+  return (await response.json()) as AdminTaskRequeueResult
+}

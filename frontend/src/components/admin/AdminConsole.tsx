@@ -4,9 +4,11 @@ import { useNavigate, useSearch } from "@tanstack/react-router"
 import { Button as UiButton } from "../ui/Button"
 import { Icon } from "../ui/Icon"
 import { Shield, X } from "../ui/icons"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../arc/tabs/tabs"
 import { UserMenu } from "../arc/user-menu/user-menu"
 import { useSignedInSession, useSession } from "../../runtime/SessionContext"
 import type { AdminSearch } from "../../lib/adminSearch"
+import { TaskQueuePanel } from "./TaskQueuePanel"
 import { UserDirectory } from "./UserDirectory"
 import { UserOverview } from "./UserOverview"
 
@@ -34,10 +36,46 @@ export function AdminConsole() {
     node?.focus()
   }, [])
 
+  const activeTab = search.tab === "tasks" ? "tasks" : "users"
+
   const updateSearch = (next: Partial<AdminSearch>) => {
     void navigate({
       to: "/admin",
       search: (previous) => ({ ...previous, ...next }),
+      replace: true,
+    })
+  }
+
+  const switchTab = (next: string) => {
+    const tab = next === "tasks" ? "tasks" : "users"
+    void navigate({
+      to: "/admin",
+      search: (): AdminSearch => (tab === "tasks" ? { tab: "tasks" } : {}),
+      replace: true,
+    })
+  }
+
+  const updateTaskSearch = (next: {
+    view?: AdminSearch["view"]
+    op?: AdminSearch["op"]
+    page?: number
+  }) => {
+    void navigate({
+      to: "/admin",
+      search: (previous) => ({
+        tab: "tasks" as const,
+        view:
+          next.view === "dead_letters"
+            ? undefined
+            : (next.view ?? previous.view),
+        op: next.op === "all" ? undefined : (next.op ?? previous.op),
+        page:
+          next.page === undefined
+            ? undefined
+            : next.page === 1
+              ? undefined
+              : next.page,
+      }),
       replace: true,
     })
   }
@@ -77,16 +115,38 @@ export function AdminConsole() {
         </div>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-6 md:px-6">
-          <UserOverview />
-          <UserDirectory
-            q={search.q ?? ""}
-            status={search.status ?? "all"}
-            page={search.page ?? 1}
-            onSearchChange={(q) => updateSearch({ q: q || undefined, page: undefined })}
-            onStatusChange={(status) => updateSearch({ status, page: undefined })}
-            onPageChange={(page) => updateSearch({ page: page === 1 ? undefined : page })}
-          />
+        <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:px-6">
+          <Tabs value={activeTab} onValueChange={switchTab}>
+            <TabsList aria-label="后台管理模块">
+              <TabsTrigger value="users">用户管理</TabsTrigger>
+              <TabsTrigger value="tasks">后台任务</TabsTrigger>
+            </TabsList>
+
+            {activeTab === "tasks" ? (
+              <TabsContent value="tasks" forceMount>
+                <TaskQueuePanel
+                  view={search.view ?? "dead_letters"}
+                  op={search.op ?? "all"}
+                  page={search.page ?? 1}
+                  onViewChange={(view) => updateTaskSearch({ view })}
+                  onOpChange={(op) => updateTaskSearch({ op })}
+                  onPageChange={(page) => updateTaskSearch({ page })}
+                />
+              </TabsContent>
+            ) : (
+              <TabsContent value="users" forceMount className="flex flex-col gap-6">
+                <UserOverview />
+                <UserDirectory
+                  q={search.q ?? ""}
+                  status={search.status ?? "all"}
+                  page={search.page ?? 1}
+                  onSearchChange={(q) => updateSearch({ q: q || undefined, page: undefined })}
+                  onStatusChange={(status) => updateSearch({ status, page: undefined })}
+                  onPageChange={(page) => updateSearch({ page: page === 1 ? undefined : page })}
+                />
+              </TabsContent>
+            )}
+          </Tabs>
         </div>
       </div>
     </div>

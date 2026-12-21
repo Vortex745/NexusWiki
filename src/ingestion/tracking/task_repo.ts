@@ -257,7 +257,7 @@ export class TaskRepo {
   requeue(taskId: number, trace?: TaskTraceContext): boolean {
     const requeued = this.db.prepare(
       `UPDATE task_pending_ops
-       SET status = 'pending', fail_count = 0, claimed_at = NULL, next_attempt_at = NULL
+       SET status = 'pending', fail_count = 0, claimed_at = NULL, next_attempt_at = NULL, execution_id = NULL
        WHERE id = ? AND status IN ('failed', 'cancelled', 'completed')`
     ).run(taskId)
     if (requeued.changes !== 1) return false
