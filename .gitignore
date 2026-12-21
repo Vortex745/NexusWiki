@@ -16,6 +16,7 @@
 !/package-lock.json
 !/tsconfig.json
 !/tsconfig.web.json
+!/tsconfig.scripts.json
 !/.oxlintrc.json
 !/vite.config.mts
 !/drizzle.config.ts
@@ -44,6 +45,7 @@
 !/scripts/builtin_pdf_extract.py
 !/scripts/builtin_pdf_preview.py
 !/scripts/check-no-use-effect.cjs
+!/scripts/ci-smoke.cjs
 !/scripts/copy-docreader-proto.cjs
 !/scripts/demo-rebuild.ts
 !/scripts/demo-reset.ts
