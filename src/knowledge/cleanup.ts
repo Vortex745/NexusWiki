@@ -6,6 +6,7 @@ import { createElasticsearchClient } from "../clients"
 import { loadConfig, resolveChunkIndexName } from "../config"
 import { createDriver } from "../graph"
 import type { DB } from "../ingestion/tracking/db"
+import { isWorkspaceTenant, workspaceChunkIndexName } from "../models/workspace_profiles"
 import type { Document } from "../types"
 
 const ASSET_NAME = /^[a-f0-9]{64}\.[a-z0-9]{1,10}$/
@@ -40,8 +41,28 @@ export class ArtifactCleanupService {
     es?: Client; graph?: Driver; imageAssetPath?: string; indexName?: string
   } = {}) {}
 
-  private get chunkIndexName(): string {
-    return resolveChunkIndexName(this.clients.indexName, this.clients.es ? undefined : loadConfig())
+  private chunkIndexNameFor(document: Document): string {
+    if (this.clients.indexName) {
+      return resolveChunkIndexName(this.clients.indexName)
+    }
+    const tenantId = document.tenantId ?? "default"
+    if (isWorkspaceTenant(tenantId)) {
+      return workspaceChunkIndexName(tenantId)
+    }
+    return resolveChunkIndexName(undefined, this.clients.es ? undefined : loadConfig())
+  }
+
+  private imageVerificationIndices(ownIndex: string): string[] {
+    if (this.clients.indexName) return [ownIndex]
+    const defaultIndex = resolveChunkIndexName(undefined, this.clients.es ? undefined : loadConfig())
+    const rows = this.db.prepare("SELECT DISTINCT tenant_id FROM sources").all() as Array<{
+      tenant_id: string
+    }>
+    const workspaceIndices = rows
+      .map((row) => row.tenant_id)
+      .filter((tenantId) => isWorkspaceTenant(tenantId))
+      .map((tenantId) => workspaceChunkIndexName(tenantId))
+    return [...new Set([ownIndex, defaultIndex, ...workspaceIndices])]
   }
 
   async run(op: CleanupOperation, document: Document): Promise<void> {
@@ -71,8 +92,9 @@ export class ArtifactCleanupService {
   }
 
   private async cleanChunks(document: Document): Promise<void> {
+    const index = this.chunkIndexNameFor(document)
     await this.withEs(async (client) => {
-      if (!await client.indices.exists({ index: this.chunkIndexName })) return
+      if (!await client.indices.exists({ index })) return
       const filter = [
         { term: { documentId: document.id } },
         { term: { tenantId: document.tenantId ?? "default" } },
@@ -80,7 +102,7 @@ export class ArtifactCleanupService {
       ]
       const paths = new Set<string>()
       for (let offset = 0; offset < 10_000; offset += 500) {
-        const result = await client.search({ index: this.chunkIndexName,
+        const result = await client.search({ index,
           from: offset, size: 500, query: { bool: { filter } },
           _source: ["metadata.image", "metadata.normalizedBlocks.image"],
         })
@@ -97,7 +119,7 @@ export class ArtifactCleanupService {
       this.db.transaction(() => {
         for (const path of paths) insert.run(document.id, path)
       })()
-      await client.deleteByQuery({ index: this.chunkIndexName,
+      await client.deleteByQuery({ index,
         query: { bool: { filter } }, conflicts: "proceed", refresh: true })
     })
   }
@@ -154,23 +176,36 @@ export class ArtifactCleanupService {
     const rows = this.db.prepare(`SELECT asset_path FROM cleanup_image_assets
       WHERE document_id = ?`).all(document.id) as Array<{ asset_path: string }>
     if (!rows.length) return
+    const ownIndex = this.chunkIndexNameFor(document)
     await this.withEs(async (client) => {
-      if (!await client.indices.exists({ index: this.chunkIndexName })) {
+      if (!await client.indices.exists({ index: ownIndex })) {
         throw new Error("cannot verify shared image references without the chunk index")
+      }
+      const existingIndices = [ownIndex]
+      for (const index of this.imageVerificationIndices(ownIndex)) {
+        if (index === ownIndex) continue
+        if (await client.indices.exists({ index })) existingIndices.push(index)
       }
       const assetRoot = resolve(this.clients.imageAssetPath ??
         loadConfig().imageAssetPath ?? join(process.cwd(), "data", "image-assets"))
       for (const { asset_path: path } of rows) {
         if (!ASSET_NAME.test(path)) throw new Error("unsafe image asset path")
-        const remaining = await client.count({ index: this.chunkIndexName,
-          query: { bool: { should: [
-            { term: { "metadata.image.assetPath": path } },
-            { term: { "metadata.image.assetPath.keyword": path } },
-            { term: { "metadata.normalizedBlocks.image.assetPath": path } },
-            { term: { "metadata.normalizedBlocks.image.assetPath.keyword": path } },
-          ], minimum_should_match: 1 } },
-        })
-        if (remaining.count === 0) {
+        let referenced = false
+        for (const index of existingIndices) {
+          const remaining = await client.count({ index,
+            query: { bool: { should: [
+              { term: { "metadata.image.assetPath": path } },
+              { term: { "metadata.image.assetPath.keyword": path } },
+              { term: { "metadata.normalizedBlocks.image.assetPath": path } },
+              { term: { "metadata.normalizedBlocks.image.assetPath.keyword": path } },
+            ], minimum_should_match: 1 } },
+          })
+          if (remaining.count > 0) {
+            referenced = true
+            break
+          }
+        }
+        if (!referenced) {
           await rm(join(assetRoot, path), { force: true })
         }
       }
