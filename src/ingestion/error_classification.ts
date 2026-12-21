@@ -197,9 +197,19 @@ export function classifyIngestionError(error: unknown): IngestionErrorClassifica
   return classify(message)
 }
 
-/** 脱敏摘要：状态可见的错误说明（截断，绝不带正文/凭据语义字段）。 */
+/** 脱敏摘要：状态可见的错误说明（剥离堆栈与凭据语义字段后截断，绝不带正文）。 */
 export function redactedFailureMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  const redacted = message.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s]*@[^\s]+/gi, "***@***")
+  const raw = error instanceof Error ? error.message : String(error)
+  const withoutStack = raw.replace(/\r?\n\s*at\s[\s\S]*$/m, "")
+  const singleLine = withoutStack.replace(/\s+/g, " ").trim()
+  const redacted = singleLine
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*@[^\s"'<>]+/gi, "***@***")
+    .replace(/\b(bearer)\s+[^\s"',;)]+/gi, "$1 ***")
+    .replace(/\b(basic)\s+[A-Za-z0-9+/=]{6,}/gi, "$1 ***")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|token|secret|password|passwd|pwd|x-api-key|authorization)\s*([=:])\s*(?!(?:bearer|basic)\s+\*\*\*)(?:"[^"]*"|'[^']*'|[^\s&,;}"']+)/gi,
+      "$1$2***",
+    )
+    .replace(/\b(?:sk|rk|pk)[-_][A-Za-z0-9_-]{16,}/g, "***")
   return redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted
 }

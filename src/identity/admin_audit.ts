@@ -13,7 +13,7 @@ import type { DB } from "../ingestion/tracking/db"
  * without touching the user registry.
  */
 
-export type AdminAuditAction = "disable" | "enable" | "reset_password"
+export type AdminAuditAction = "disable" | "enable" | "reset_password" | "requeue_task"
 
 export interface AdminAuditEntry {
   actor: string

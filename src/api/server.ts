@@ -26,6 +26,7 @@ import { createSourceGovernanceRouter } from "./source_governance"
 import { createStatusRouter } from "./status"
 import { createSessionRouter, type LocalAuthOptions } from "./session"
 import { createAdminUsersRouter } from "./admin_users"
+import { createAdminTasksRouter } from "./admin_tasks"
 import { SqliteAdminAuditStore } from "../identity/admin_audit"
 import {
   createRetrievalScopeResolver,
@@ -511,6 +512,13 @@ export function createApp(options: {
       // AC-05: resets go through the SAME credential authority the sign-in
       // proxy uses; absent in bare mounts, where the route answers 503.
       ...(options.demoAuth ? { localAuth: options.demoAuth.localAuth } : {}),
+    }),
+  )
+  app.use(
+    "/api",
+    createAdminTasksRouter({
+      db,
+      audit: adminAudit,
     }),
   )
   // Ticket 09 P5: mount the Handoff HTTP API (spec §8 L1549-1552).

@@ -1227,10 +1227,23 @@ export class IngestionLifecycle {
           stale: true, error: "superseded by a newer execution" }
       }
       const message = error instanceof Error ? error.message : String(error)
+      const errorStack = error instanceof Error ? error.stack ?? null : null
+      const finishedAt = this.now()
       const delay = RETRY_DELAYS_MS[task.failCount]
       const nextAttemptAt = delay === undefined ? null
-        : new Date(this.now().getTime() + delay).toISOString()
-      this.taskRepo.recordFailure(task.id, nextAttemptAt, task.executionId)
+        : new Date(finishedAt.getTime() + delay).toISOString()
+      const recorded = delay === undefined
+        ? this.taskRepo.deadLetter(
+            task,
+            message,
+            errorStack,
+            finishedAt.toISOString()
+          )
+        : this.taskRepo.recordFailure(task.id, nextAttemptAt, task.executionId)
+      if (!recorded) {
+        return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
+          stale: true, error: "superseded by a newer execution" }
+      }
       return { taskId: task.id, docId: task.docId, rootSpanId: "", success: false,
         error: message }
     }
