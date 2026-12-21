@@ -34,6 +34,7 @@ import {
   RerankerNotConfiguredError,
   validateChannelSelection,
 } from "./interface"
+import { chunkTextQuery } from "./lexical_query"
 import { rrf } from "./rrf"
 import { navigatePageIndex } from "../page_index"
 
@@ -448,12 +449,12 @@ export class RuntimeSearchOperations implements SearchOperations {
 
   async bm25Search(query: Query, topK: number, accessContext?: AccessContext, retrievalScope?: RetrievalScope, signal?: AbortSignal): Promise<RetrievalResult[]> {
     // Ticket 05 (KB-03A): empty scope = no knowledge context, no query.
-    if (hasNoKnowledgeContext(retrievalScope)) return []
+    if (!query.text.trim() || hasNoKnowledgeContext(retrievalScope)) return []
     const res = await this.dependencies.es.search({
       index: this.indexName,
       query: {
         bool: {
-          must: [{ match: { content: query.text } }],
+          must: [chunkTextQuery(query.text)],
           filter: [
             childFilter(),
             ...this.activeTermsFilter(),
@@ -464,7 +465,9 @@ export class RuntimeSearchOperations implements SearchOperations {
       },
       size: topK,
       _source: true,
+      allow_partial_search_results: false,
     }, { signal })
+    if (res.timed_out || res._shards?.failed) throw new Error("BM25 search returned incomplete results")
     return res.hits.hits.map((hit) => ({
       chunk: hit._source as unknown as Chunk,
       score: hit._score ?? 0,
@@ -530,7 +533,8 @@ export class RuntimeSearchOperations implements SearchOperations {
         "Answer run cancelled during graph query"
       )
       const names = [...new Set(
-        res.records.flatMap((record) => record.get("names") as string[])
+        res.records.flatMap((record) => (record.get("names") ?? []) as string[])
+          .map(name => name.trim()).filter(Boolean)
       )]
       const relations = res.records.flatMap((record) =>
         (record.get("relationGroups") as unknown[]).flatMap((group) => {
@@ -603,7 +607,8 @@ export class RuntimeSearchOperations implements SearchOperations {
             }
           : {
               bool: {
-                must: [{ multi_match: { query: names.join(" "), fields: ["content"] } }],
+                should: names.map(chunkTextQuery),
+                minimum_should_match: 1,
                 // P2.2: fallback path mirrors primary path ACL + active-version
                 // filters (closes GRAPH_RETRIEVAL_FALLBACK_BYPASS).
                 // Ticket 06 (KB-03B): fallback hydration carries the knowledge
@@ -613,7 +618,9 @@ export class RuntimeSearchOperations implements SearchOperations {
             },
         size: topK,
         _source: true,
+        allow_partial_search_results: false,
       }, { signal })
+      if (esRes.timed_out || esRes._shards?.failed) throw new Error("Graph search returned incomplete results")
       return esRes.hits.hits.map((hit) => {
         const chunk = hit._source as unknown as Chunk
         const identity = `${chunk.documentId}\0${chunk.id}`
