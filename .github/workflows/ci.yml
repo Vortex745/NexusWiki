@@ -1,27 +1,9 @@
 name: CI
 
-# Workflow-level paths-ignore is safe only while Build and typecheck is not a
-# required status check. If it is ever made required in branch protection or
-# rulesets, move filtering to a job-level detector plus an always-running
-# fail-closed verdict job so skipped runs never strand PRs in Pending.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - '.env.example'
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'docker-compose*.yml'
-      - 'docker/**'
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - '.env.example'
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'docker-compose*.yml'
-      - 'docker/**'
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -34,13 +16,40 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Build and typecheck
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      check: ${{ steps.diff.outputs.check }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+      - name: Skip only documentation changes
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          check=true
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$BASE" != 0000000000000000000000000000000000000000 ]] &&
+             git diff --no-renames --quiet "$BASE" HEAD -- . ':(exclude,glob)**/*.md'; then
+            check=false
+          fi
+          echo "check=$check" >> "$GITHUB_OUTPUT"
+
+  static:
+    name: Static checks
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -52,28 +61,102 @@ jobs:
           node --version
           npm --version
       - name: Install dependencies
-        id: install
+        run: npm ci --prefer-offline
+      - run: npm run lint
+      - run: npm run lint:web
+      - run: npm run lint:frontend
+      - run: npm run typecheck:web
+      - run: npm run lint:scripts
+      - run: npm run typecheck:scripts
+      - run: python3 -m py_compile scripts/*.py
+
+  build:
+    name: Build and offline HTTP verification
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Report tool versions
+        run: |
+          node --version
+          npm --version
+      - name: Install dependencies
         run: npm ci --prefer-offline
       - name: Check SQLite native binding
         run: node -e "require('better-sqlite3')(':memory:').close()"
-      - name: Lint backend and agent
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run lint
-      - name: Check frontend (ban useEffect)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run lint:web
-      - name: Build backend and typecheck frontend
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        shell: bash
+      - run: npm run build
+      - run: npm run build:web
+      - name: Verify build artifacts
         run: |
-          npm run typecheck:web > "$RUNNER_TEMP/web-types.log" 2>&1 &
-          types_pid=$!
-          result=0
-          npm run build || result=1
-          wait "$types_pid" || result=1
-          cat "$RUNNER_TEMP/web-types.log"
-          exit "$result"
-      # Start writes frontend/dist/client; the backend compiler writes dist/.
-      - name: Build frontend
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run build:web
+          test -s dist/index.js
+          test -s dist/ingestion/parser/docreader.proto
+          cmp src/ingestion/parser/docreader.proto dist/ingestion/parser/docreader.proto
+          test -s frontend/dist/client/index.html
+          for font in frontend/dist/client/fonts/*.woff2; do test -s "$font"; done
+          diff -qr frontend/public/fonts frontend/dist/client/fonts
+      - name: Verify offline HTTP behavior
+        run: node scripts/ci-smoke.cjs
+
+  security:
+    name: Workflow and secrets
+    needs: changes
+    if: needs.changes.outputs.check == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install verified Linux binaries
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          tar -xzf actionlint.tar.gz actionlint
+          curl -fsSL --retry 3 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+      - name: Lint CI workflow
+        run: '"$RUNNER_TEMP/actionlint" .github/workflows/ci.yml'
+      - name: Scan checkout for secrets
+        run: |
+          ignore="$RUNNER_TEMP/.gitleaksignore"
+          : > "$ignore"
+          # Only the existing local Langfuse example at this exact line.
+          if sed -n '227p' docker-compose.op-stack.yml | tr -d '\r' | sha256sum | grep -q '^2aa70ad16916b8786cff54b92781a8703a9061270524abab0ec33912b99fb858 '; then
+            echo 'docker-compose.op-stack.yml:generic-api-key:227' > "$ignore"
+          fi
+          "$RUNNER_TEMP/gitleaks" dir --redact=100 --gitleaks-ignore-path "$ignore" .
+
+  verdict:
+    name: Build and typecheck
+    needs: [changes, static, build, security]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all expected results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CHECK: ${{ needs.changes.outputs.check }}
+          STATIC: ${{ needs.static.result }}
+          BUILD: ${{ needs.build.result }}
+          SECURITY: ${{ needs.security.result }}
+        run: |
+          echo "changes=$CHANGES check=$CHECK static=$STATIC build=$BUILD security=$SECURITY"
+          case "$CHANGES/$CHECK/$STATIC/$BUILD/$SECURITY" in
+            success/true/success/success/success|success/false/skipped/skipped/skipped) exit 0 ;;
+            *) exit 1 ;;
+          esac

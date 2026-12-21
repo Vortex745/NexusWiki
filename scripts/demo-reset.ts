@@ -17,6 +17,7 @@
  */
 
 import "dotenv/config"
+import type { estypes, TransportRequestOptions } from "@elastic/elasticsearch"
 import neo4j from "neo4j-driver"
 import { createElasticsearchClient } from "../src/clients"
 import { loadConfig } from "../src/config"
@@ -121,9 +122,12 @@ async function main(): Promise<number> {
     // The real client's top-level `exists` is the DOCUMENT exists API — the
     // namespace reset needs the INDEX exists (`indices.exists`).
     es: {
-      exists: (request, meta) => es.indices.exists(request, meta),
-      count: (request, meta) => es.count(request, meta),
-      deleteByQuery: (request, meta) => es.deleteByQuery(request, meta),
+      exists: (request, meta?: TransportRequestOptions) => es.indices.exists(request, meta),
+      count: (request: estypes.CountRequest & { index: string }, meta?: TransportRequestOptions) => es.count(request, meta),
+      async deleteByQuery(request: estypes.DeleteByQueryRequest & { index: string; query: estypes.QueryDslQueryContainer }, meta?: TransportRequestOptions) {
+        const result = await es.deleteByQuery(request, meta)
+        return { deleted: result.deleted ?? 0 }
+      },
     },
     // The SAME graph adapter the one-time rebuild uses — one strip rule
     // implementation, no drift.

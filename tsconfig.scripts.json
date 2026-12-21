@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": ".", "noEmit": true },
+  "files": [
+    "scripts/demo-rebuild.ts",
+    "scripts/demo-reset.ts",
+    "scripts/demo-seed.ts",
+    "scripts/docreader-probe.ts",
+    "scripts/migrate-chunk-index.ts",
+    "scripts/release-promotion-check.ts"
+  ],
+  "include": ["src/types/**/*.d.ts"]
+}
