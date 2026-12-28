@@ -8,7 +8,7 @@ import type { DB } from "../ingestion/tracking/db"
 import { SqliteLocalUserStore } from "../identity/local_users"
 import { openDb } from "../ingestion/tracking/db"
 import { AnswerTraceRepository } from "../answer/trace_repository"
-import { loadConfig, resolveChunkIndexName } from "../config"
+import { loadConfig } from "../config"
 import { createProcessRuntime, type ProcessRuntime } from "../runtime/process_runtime"
 import { createChatRouter, type AnswerEventsSource } from "./chat"
 import ingestRouter, { rawIngestRouter } from "./ingest"
@@ -77,7 +77,7 @@ import {
   InvalidAssistantCommandError,
 } from "../assistants/assistant_service"
 import { ModelProfileRegistry } from "../models/profiles"
-import { WorkspaceModelProfileStore } from "../models/workspace_profiles"
+import { chunkIndexNameForTenant, WorkspaceModelProfileStore } from "../models/workspace_profiles"
 import type { Logger } from "../logging/logger"
 import { createHttpLogLifecycle, type HttpLogLifecycleOptions } from "../logging/http_lifecycle"
 import { createServerLogger } from "../logging/composition"
@@ -392,6 +392,8 @@ export function createApp(options: {
   // Ticket 11 (DOC-01A): the knowledge-base document catalog. The chat-scope
   // identity middleware mounted at the /api/knowledge-bases prefix above also
   // guards this route; reader/admin visibility is resolved in-handler.
+  const chunkClient = options.processRuntime?.elasticsearch
+  const indexForTenant = (tenantId: string) => chunkIndexNameForTenant(tenantId, options.config ?? {})
   app.use(
     "/api",
     createDocumentsRouter({
@@ -403,8 +405,8 @@ export function createApp(options: {
       extractionEvidenceRepo: new ExtractionEvidenceRepository(db),
       // Ticket 13 (DOC-02): chunk reads need the shared Elasticsearch client —
       // absent in bare createApp() mounts (tests), where chunk views answer 503.
-      ...(options.processRuntime
-        ? { chunkReader: createEsChunkReader(options.processRuntime.elasticsearch, resolveChunkIndexName(undefined, options.config)) }
+      ...(chunkClient
+        ? { chunkReaderFor: (tenantId: string) => createEsChunkReader(chunkClient, indexForTenant(tenantId)) }
         : {}),
     })
   )
@@ -421,7 +423,7 @@ export function createApp(options: {
         ? {
             neo4jDriver: options.processRuntime.neo4jDriver,
             es: options.processRuntime.elasticsearch,
-            indexName: resolveChunkIndexName(undefined, options.config),
+            indexForTenant,
             activeVersionRepo: new ActiveVersionRepository(db),
           }
         : {}),

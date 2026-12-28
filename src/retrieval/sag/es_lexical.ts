@@ -3,6 +3,8 @@ import type { AccessContext } from "../../access/context"
 import type { Chunk, RetrievalResult } from "../../types"
 import type { RetrievalScope } from "../../types/retrieval_scope"
 import { accessContextFilter, activeTermsFilterFor, childFilter, hasNoKnowledgeContext, knowledgeBaseFilter } from "../search/searcher"
+import { CHUNK_TEXT_FIELD_PATHS } from "../../ingestion/storage/chunk_index_schema"
+import { chunkExpansionQuery, chunkTextQuery } from "../search/lexical_query"
 import { interleave, tokenize, type ExpansionTerm } from "./text"
 
 export interface LexicalCandidate {
@@ -29,19 +31,6 @@ function candidates(hits: estypes.SearchHit<Chunk>[]): LexicalCandidate[] {
   }] : [])
 }
 
-function questionClauses(text: string): estypes.QueryDslQueryContainer[] {
-  return [{ match: { content: text } }, { match: { "metadata.title": { query: text, boost: 1.5 } } }]
-}
-
-function termClause({ term, kind }: ExpansionTerm): estypes.QueryDslQueryContainer {
-  const clauses = ["content", "metadata.title"].map((field) =>
-    kind === "name_phrase" || /\p{Script=Han}/u.test(term)
-      ? { match_phrase: { [field]: term } }
-      : { match: { [field]: term } },
-  )
-  return { bool: { should: clauses, minimum_should_match: 1 } }
-}
-
 interface LexicalClient {
   search(request: estypes.SearchRequest, options: { signal?: AbortSignal }): Promise<estypes.SearchResponse<Chunk>>
   msearch(request: estypes.MsearchRequest, options: { signal?: AbortSignal }): Promise<estypes.MsearchResponse<Chunk>>
@@ -59,17 +48,18 @@ export class EsSagLexicalStore {
   }
 
   async initialRecall(text: string, limit: number, scope: LexicalScope): Promise<LexicalCandidate[]> {
-    if (hasNoKnowledgeContext(scope.retrievalScope)) return []
+    if (!text.trim() || hasNoKnowledgeContext(scope.retrievalScope)) return []
     const phrases = [...new Set(tokenize(text))].filter((term) => term.length >= 2)
-      .map((term) => ({ match_phrase: { content: term } }))
+      .map((term) => ({ match_phrase: { [CHUNK_TEXT_FIELD_PATHS.contentSag]: term } }))
     const response = await this.es.search({
       index: this.index,
-      query: { bool: { should: [...questionClauses(text), ...phrases], minimum_should_match: 1, filter: this.filters(scope) } },
+      query: { bool: { must: [chunkTextQuery(text)], should: phrases, filter: this.filters(scope) } },
       size: limit,
       _source: { excludes: ["embedding"] },
       track_total_hits: false,
       allow_partial_search_results: false,
     }, { signal: scope.signal })
+    if (response.timed_out || response._shards?.failed) throw new Error("SAG lexical search returned incomplete results")
     return candidates(response.hits.hits)
   }
 
@@ -77,7 +67,7 @@ export class EsSagLexicalStore {
     if (hasNoKnowledgeContext(scope.retrievalScope)) return { totalChunks: 0, frequencies: new Map<string, number>() }
     const unique = [...new Map(terms.map((term) => [term.term, term])).values()]
     const filter = this.filters(scope)
-    const queries = [{ match_all: {} }, ...unique.map(termClause)]
+    const queries = [{ match_all: {} }, ...unique.map(chunkExpansionQuery)]
     const responses = await this.multiSearch(queries.map((query) => ({
       query: { bool: { filter, must: [query] } }, size: 0, track_total_hits: true,
     })), scope.signal)
@@ -86,10 +76,11 @@ export class EsSagLexicalStore {
   }
 
   async expansionRecall(text: string, terms: ExpansionTerm[], seen: readonly string[], limit: number, scope: LexicalScope): Promise<LexicalCandidate[]> {
-    if (terms.length === 0 || hasNoKnowledgeContext(scope.retrievalScope)) return []
+    if (!text.trim() || terms.length === 0 || hasNoKnowledgeContext(scope.retrievalScope)) return []
     const filter = this.filters(scope)
+    const question = chunkTextQuery(text)
     const responses = await this.multiSearch(terms.map((term) => ({
-      query: { bool: { filter, must: [termClause(term)], should: questionClauses(text), ...(
+      query: { bool: { filter, must: [chunkExpansionQuery(term)], should: [question], ...(
         seen.length ? { must_not: [{ ids: { values: [...seen] } }] } : {}
       ) } },
       size: limit,
@@ -105,7 +96,7 @@ export class EsSagLexicalStore {
     const { responses } = await this.es.msearch({ searches }, { signal })
     if (responses.length !== queries.length) throw new Error("SAG lexical search returned incomplete results")
     return responses.map((response) => {
-      if (!("hits" in response)) throw new Error("SAG lexical search failed")
+      if (!("hits" in response) || response.timed_out || response._shards?.failed) throw new Error("SAG lexical search failed")
       return response
     })
   }
